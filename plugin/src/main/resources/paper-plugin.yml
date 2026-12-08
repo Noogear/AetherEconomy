@@ -1,0 +1,16 @@
+name: AetherEconomy
+version: '${version}'
+main: com.aether.economy.plugin.AetherEconomyPlugin
+api-version: '26.3'
+folia-supported: true
+load: STARTUP
+dependencies:
+  server:
+    AetherLib: {load: BEFORE, required: true, join-classpath: true}
+    Vault: {load: BEFORE, required: false, join-classpath: true}
+    VaultUnlocked: {load: BEFORE, required: false, join-classpath: true}
+    PlaceholderAPI: {load: BEFORE, required: false, join-classpath: true}
+permissions:
+  aethereco.balance.others: {default: op}
+  aethereco.pay: {default: true}
+  aethereco.admin: {default: op}

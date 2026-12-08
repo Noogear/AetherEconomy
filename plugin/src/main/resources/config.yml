@@ -1,0 +1,22 @@
+pay-confirm-threshold-minor: 1000000
+currencies:
+  coins:
+    display-name: "金币"
+    symbol: "⛁"
+    scale: 2
+    default-balance-minor: 10000
+    max-balance-minor: 90000000000000
+    vault-primary: true
+    payable: true
+    pay-tax-ppm: 10000
+    island-bank-allowed: true
+  stardust:
+    display-name: "星尘币"
+    symbol: "✦"
+    scale: 0
+    default-balance-minor: 0
+    max-balance-minor: 100000000
+    vault-primary: false
+    payable: false
+    pay-tax-ppm: 0
+    island-bank-allowed: false

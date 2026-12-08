@@ -1,0 +1,18 @@
+title: '<lang:dialogs.transfer.title>'
+type: confirmation
+permission: aethereco.pay
+options:
+  after-action: close
+  can-close-with-escape: false
+body:
+  summary:
+    content:
+      - '<lang:dialogs.transfer.recipient>'
+      - '<lang:dialogs.transfer.amount>'
+      - '<lang:dialogs.transfer.net>'
+"yes":
+  label: '<lang:dialogs.transfer.confirm>'
+  actions:
+    - 'call: economy:confirm-transfer'
+"no":
+  label: '<lang:dialogs.transfer.cancel>'

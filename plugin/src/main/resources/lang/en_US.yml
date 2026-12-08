@@ -1,0 +1,64 @@
+dialogs:
+  transfer:
+    title: "<gold>Large Transfer Confirmation</gold>"
+    recipient: "<gray>Recipient: <white>{recipient}</white></gray>"
+    amount: "<gray>Total Deducted: <gold>{amount}</gold></gray>"
+    net: "<gray>Amount Received: <green>{net}</green></gray>"
+    confirm: "<green>Confirm Transfer</green>"
+    cancel: "<red>Cancel</red>"
+    expired: "<red>Transfer request has expired. Please try again.</red>"
+    open-failed: "<red>Could not open the transfer confirmation dialog.</red>"
+
+commands:
+  common:
+    player-not-found: "<red>Player not found.</red>"
+    unknown-currency: "<red>Unknown currency.</red>"
+  money:
+    no-permission-others: "<red>You do not have permission to view other players' balances.</red>"
+    specify-player: "<red>Please specify a known player.</red>"
+    balance: "<gray>{currency}:</gray> <gold>{balance}</gold>"
+  pay:
+    toggle-enabled: "<yellow>Do-not-disturb enabled: incoming player transfers are now blocked.</yellow>"
+    toggle-disabled: "<green>Do-not-disturb disabled: incoming player transfers are now allowed.</green>"
+    usage: "<red>Usage: /pay <player> <amount (supports k/m/b/all/half/%)> [currency]</red>"
+    self-transfer: "<red>You cannot transfer money to yourself.</red>"
+    recipient-blocked: "<red>That player has disabled incoming transfers.</red>"
+    currency-not-payable: "<red>This currency is bound and cannot be transferred between players.</red>"
+    invalid-amount: "<red>Invalid amount or out of range ({error}).</red>"
+    net-too-small: "<red>Amount received after tax must be greater than zero.</red>"
+    failed: "<red>Transfer failed ({error}).</red>"
+    sent: "<green>Sent <gold>{net}</gold> to <white>{recipient}</white>.</green>"
+    sent-taxed: "<green>Sent <gold>{net}</gold> to <white>{recipient}</white> <gray>(tax: {tax})</gray>.</green>"
+    received: "<green>Received <gold>+{net}</gold> from <white>{sender}</white>.</green>"
+  eco:
+    usage: "<red>Usage: /eco {action} <player> <amount> [currency]</red>"
+    invalid-amount: "<red>Invalid adjustment amount ({error}).</red>"
+    no-change: "<gray>Balance unchanged.</gray>"
+    adjust-failed: "<red>Adjustment failed ({error}).</red>"
+    adjust-success: "<green>Adjustment applied: <white>{player}</white> now has <gold>{balance}</gold>.</green>"
+    already-default: "<gray>Balance is already at its default value.</gray>"
+    reset-failed: "<red>Reset failed ({error}).</red>"
+    reset-success: "<green>Reset <white>{player}</white>'s {currency} to <gold>{balance}</gold>.</green>"
+    log-failed: "<red>Failed to query transaction history.</red>"
+  report:
+    unavailable: "<red>Economy report is temporarily unavailable.</red>"
+
+reports:
+  baltop:
+    header: "<gold><bold>═══ {currency} Balance Top (Page {page}) ═══</bold></gold>"
+    empty: "<gray>No leaderboard data yet.</gray>"
+    entry: "<yellow>#{rank}</yellow> <white>{player}</white> <gray>-</gray> <green>{balance}</green>"
+  macro:
+    header: "<gold><bold>═══ {currency} Macro Economy ({hours}h) ═══</bold></gold>"
+    ratio-balanced: "1.00 (Balanced)"
+    ratio-faucet-only: "∞ (Faucet only)"
+    supply: "<gray>Circulating Supply (M2):</gray> <yellow>{supply}</yellow> <dark_gray>|</dark_gray> <gray>Faucet/Sink Ratio:</gray> <aqua>{ratio}</aqua>"
+    totals: "<green>Total Faucet: +{faucet}</green> <dark_gray>|</dark_gray> <red>Total Sink: -{sink}</red> <dark_gray>|</dark_gray> <light_purple>P2P Volume: {p2p}</light_purple>"
+    channel: "  <gray>• {channel}:</gray> <green>+{faucet}</green> / <red>-{sink}</red> / <light_purple>P2P {p2p}</light_purple>"
+  history:
+    header: "<gold><bold>═══ {player} Transaction History (Page {page}) ═══</bold></gold>"
+    empty: "<gray>No transaction records found.</gray>"
+    delta-positive: "<green>+{delta}</green>"
+    delta-negative: "<red>{delta}</red>"
+    entry: "<dark_gray>[{timestamp}]</dark_gray> <gray>{channel}</gray> {delta} <dark_gray>→ {balance}</dark_gray>"
+    entry-note: "<dark_gray>[{timestamp}]</dark_gray> <gray>{channel}</gray> {delta} <dark_gray>→ {balance}</dark_gray> <gray>({note})</gray>"

@@ -1,0 +1,24 @@
+# Gradle
+.gradle/
+**/build/
+out/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE / OS
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.project
+.classpath
+.DS_Store
+Thumbs.db
+
+# Logs & local database artifacts
+*.log
+hs_err_pid*.log
+*.db
+*.db-wal
+*.db-shm

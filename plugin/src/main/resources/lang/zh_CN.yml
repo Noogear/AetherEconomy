@@ -1,0 +1,64 @@
+dialogs:
+  transfer:
+    title: "<gold>大额转账确认</gold>"
+    recipient: "<gray>收款人: <white>{recipient}</white></gray>"
+    amount: "<gray>扣除总额: <gold>{amount}</gold></gray>"
+    net: "<gray>实际到账: <green>{net}</green></gray>"
+    confirm: "<green>确认转账</green>"
+    cancel: "<red>取消</red>"
+    expired: "<red>转账已失效，请重新发起。</red>"
+    open-failed: "<red>无法打开转账确认。</red>"
+
+commands:
+  common:
+    player-not-found: "<red>找不到该玩家。</red>"
+    unknown-currency: "<red>未知币种。</red>"
+  money:
+    no-permission-others: "<red>你没有查询他人余额的权限。</red>"
+    specify-player: "<red>请指定一名已知玩家。</red>"
+    balance: "<gray>{currency}:</gray> <gold>{balance}</gold>"
+  pay:
+    toggle-enabled: "<yellow>已开启防骚扰模式：拒绝接收他人转账。</yellow>"
+    toggle-disabled: "<green>已关闭防骚扰模式：恢复接收他人转账。</green>"
+    usage: "<red>用法: /pay <玩家> <金额(支持k/m/b/万/亿/all/half/%)> [币种]</red>"
+    self-transfer: "<red>无法向自己转账。</red>"
+    recipient-blocked: "<red>对方已关闭玩家转账接收。</red>"
+    currency-not-payable: "<red>该币种为绑定货币，禁止玩家间转账。</red>"
+    invalid-amount: "<red>金额格式无效或超出限制 ({error})。</red>"
+    net-too-small: "<red>扣税后到账金额必须大于零。</red>"
+    failed: "<red>转账失败 ({error})。</red>"
+    sent: "<green>成功向 <white>{recipient}</white> 转账 <gold>{net}</gold>。</green>"
+    sent-taxed: "<green>成功向 <white>{recipient}</white> 转账 <gold>{net}</gold> <gray>(税费 {tax})</gray>。</green>"
+    received: "<green>收到来自 <white>{sender}</white> 的转账 <gold>+{net}</gold>。</green>"
+  eco:
+    usage: "<red>用法: /eco {action} <玩家> <金额> [币种]</red>"
+    invalid-amount: "<red>调账金额无效 ({error})。</red>"
+    no-change: "<gray>余额无变化。</gray>"
+    adjust-failed: "<red>调账失败 ({error})。</red>"
+    adjust-success: "<green>调账成功：<white>{player}</white> 当前余额 <gold>{balance}</gold>。</green>"
+    already-default: "<gray>余额已为初始值。</gray>"
+    reset-failed: "<red>重置失败 ({error})。</red>"
+    reset-success: "<green>已重置 <white>{player}</white> 的 {currency} 至 <gold>{balance}</gold>。</green>"
+    log-failed: "<red>流水查询失败。</red>"
+  report:
+    unavailable: "<red>经济报表暂不可用。</red>"
+
+reports:
+  baltop:
+    header: "<gold><bold>═══ {currency} 财富排行榜 (第 {page} 页) ═══</bold></gold>"
+    empty: "<gray>暂无排行数据。</gray>"
+    entry: "<yellow>#{rank}</yellow> <white>{player}</white> <gray>-</gray> <green>{balance}</green>"
+  macro:
+    header: "<gold><bold>═══ {currency} 宏观经济监控 ({hours}h) ═══</bold></gold>"
+    ratio-balanced: "1.00 (平衡)"
+    ratio-faucet-only: "∞ (纯投放)"
+    supply: "<gray>全服流通总量 M2:</gray> <yellow>{supply}</yellow> <dark_gray>|</dark_gray> <gray>印钞/回收比:</gray> <aqua>{ratio}</aqua>"
+    totals: "<green>总投放: +{faucet}</green> <dark_gray>|</dark_gray> <red>总回收: -{sink}</red> <dark_gray>|</dark_gray> <light_purple>玩家流通: {p2p}</light_purple>"
+    channel: "  <gray>• {channel}:</gray> <green>+{faucet}</green> / <red>-{sink}</red> / <light_purple>P2P {p2p}</light_purple>"
+  history:
+    header: "<gold><bold>═══ {player} 经济流水 (第 {page} 页) ═══</bold></gold>"
+    empty: "<gray>暂无流水记录。</gray>"
+    delta-positive: "<green>+{delta}</green>"
+    delta-negative: "<red>{delta}</red>"
+    entry: "<dark_gray>[{timestamp}]</dark_gray> <gray>{channel}</gray> {delta} <dark_gray>→ {balance}</dark_gray>"
+    entry-note: "<dark_gray>[{timestamp}]</dark_gray> <gray>{channel}</gray> {delta} <dark_gray>→ {balance}</dark_gray> <gray>({note})</gray>"
