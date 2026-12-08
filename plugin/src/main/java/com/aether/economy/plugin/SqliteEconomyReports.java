@@ -47,6 +47,10 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
     private final @Nullable SqliteLedger ledger;
     private final ExecutorService reader;
     private final Connection readConnection;
+    private final PreparedStatement psSupplyLimbs;
+    private final PreparedStatement psMacroHourly;
+    private final PreparedStatement psLeaderboard;
+    private final PreparedStatement psHistory;
     private final ConcurrentHashMap<Integer, CachedLeaderboard> leaderboardCache = new ConcurrentHashMap<>();
 
     private record CachedLeaderboard(long expiresAtMs, List<Balance> entries) {}
@@ -61,12 +65,55 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
         this.ledger = ledger;
         this.reader = Executors.newSingleThreadExecutor(
                 Thread.ofPlatform().daemon(true).name("AetherEconomy-Reports").factory());
+        Connection conn = null;
+        PreparedStatement supplyLimbs = null;
+        PreparedStatement macroHourly = null;
+        PreparedStatement leaderboard = null;
+        PreparedStatement history = null;
         try {
-            this.readConnection = openReadOnly(databasePath);
+            conn = openReadOnly(databasePath);
+            supplyLimbs = conn.prepareStatement("""
+                    SELECT COALESCE(SUM(balance_minor & 16777215), 0),
+                           COALESCE(SUM((balance_minor >> 24) & 1048575), 0),
+                           COALESCE(SUM(balance_minor >> 44), 0)
+                    FROM aethereco_accounts
+                    WHERE account_type IN (0, 1, 2) AND currency_key = ?
+                    """);
+            macroHourly = conn.prepareStatement("""
+                    SELECT channel, mint_minor, sink_minor, p2p_volume_minor
+                    FROM aethereco_macro_hourly
+                    WHERE currency_key = ? AND bucket_hour >= ?
+                    """);
+            leaderboard = conn.prepareStatement("""
+                    SELECT a.owner_key, a.balance_minor, p.player_name
+                    FROM aethereco_accounts a
+                    LEFT JOIN aethereco_player_prefs p ON p.player_uuid = a.owner_key
+                    WHERE a.account_type = ? AND a.currency_key = ? AND a.balance_minor > 0
+                    ORDER BY a.balance_minor DESC, a.owner_key ASC
+                    LIMIT ?
+                    """);
+            history = conn.prepareStatement("""
+                    SELECT seq_id, tx_id, ts_ms, channel, account_type, owner_key, currency_key,
+                           delta_minor, balance_after, actor_uuid, note
+                    FROM aethereco_ledger
+                    WHERE account_type = ? AND owner_key = ?
+                    ORDER BY ts_ms DESC, seq_id DESC
+                    LIMIT ? OFFSET ?
+                    """);
         } catch (SQLException ex) {
+            closeQuietly(history);
+            closeQuietly(leaderboard);
+            closeQuietly(macroHourly);
+            closeQuietly(supplyLimbs);
+            closeQuietly(conn);
             this.reader.shutdownNow();
             throw new IllegalStateException("Failed to open read-only economy report connection", ex);
         }
+        this.readConnection = conn;
+        this.psSupplyLimbs = supplyLimbs;
+        this.psMacroHourly = macroHourly;
+        this.psLeaderboard = leaderboard;
+        this.psHistory = history;
     }
 
     private static Connection openReadOnly(Path databasePath) throws SQLException {
@@ -127,42 +174,37 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
         if (ledger != null) {
             ledger.flush().join();
         }
-        BigInteger supply = BigInteger.ZERO;
+        BigInteger supply;
         Map<TxChannel, Flow> channels = new EnumMap<>(TxChannel.class);
         try {
-            try (PreparedStatement ps = readConnection.prepareStatement("""
-                    SELECT balance_minor FROM aethereco_accounts
-                    WHERE account_type IN (0, 1, 2) AND currency_key = ?
-                    """)) {
-                ps.setString(1, spec.id().key());
-                try (var rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        supply = supply.add(BigInteger.valueOf(rs.getLong(1)));
-                    }
+            if (ledger != null) {
+                // O(1) exact in-memory supply accumulator (zero full-table scan or per-row BigInteger allocation)
+                supply = ledger.exactCirculatingSupply(spec.id());
+            } else {
+                // Standalone fallback: 3-limb bit-split SUM inside SQLite (1 row returned, zero 64-bit overflow)
+                psSupplyLimbs.setString(1, spec.id().key());
+                try (var rs = psSupplyLimbs.executeQuery()) {
+                    supply = rs.next()
+                            ? SqliteKeyCodec.exactSumFromLimbs(rs.getLong(1), rs.getLong(2), rs.getLong(3))
+                            : BigInteger.ZERO;
                 }
             }
             TxChannel[] allChannels = TxChannel.values();
-            try (PreparedStatement ps = readConnection.prepareStatement("""
-                    SELECT channel, mint_minor, sink_minor, p2p_volume_minor
-                    FROM aethereco_macro_hourly
-                    WHERE currency_key = ? AND bucket_hour >= ?
-                    """)) {
-                ps.setString(1, spec.id().key());
-                ps.setLong(2, minHour);
-                try (var rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        int chOrd = rs.getInt(1);
-                        if (chOrd < 0 || chOrd >= allChannels.length) continue;
-                        BigInteger mint = parseBigInt(rs.getString(2));
-                        BigInteger sink = parseBigInt(rs.getString(3));
-                        BigInteger p2p = parseBigInt(rs.getString(4));
-                        if (mint.signum() != 0 || sink.signum() != 0 || p2p.signum() != 0) {
-                            TxChannel ch = allChannels[chOrd];
-                            Flow prev = channels.get(ch);
-                            channels.put(ch, prev == null
-                                    ? new Flow(mint, sink, p2p)
-                                    : new Flow(prev.faucet().add(mint), prev.sink().add(sink), prev.p2p().add(p2p)));
-                        }
+            psMacroHourly.setString(1, spec.id().key());
+            psMacroHourly.setLong(2, minHour);
+            try (var rs = psMacroHourly.executeQuery()) {
+                while (rs.next()) {
+                    int chOrd = rs.getInt(1);
+                    if (chOrd < 0 || chOrd >= allChannels.length) continue;
+                    BigInteger mint = parseBigInt(rs.getString(2));
+                    BigInteger sink = parseBigInt(rs.getString(3));
+                    BigInteger p2p = parseBigInt(rs.getString(4));
+                    if (mint.signum() != 0 || sink.signum() != 0 || p2p.signum() != 0) {
+                        TxChannel ch = allChannels[chOrd];
+                        Flow prev = channels.get(ch);
+                        channels.put(ch, prev == null
+                                ? new Flow(mint, sink, p2p)
+                                : new Flow(prev.faucet().add(mint), prev.sink().add(sink), prev.p2p().add(p2p)));
                     }
                 }
             }
@@ -177,25 +219,14 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
             ledger.flush().join();
         }
         List<Balance> out = new ArrayList<>();
-        try (PreparedStatement ps = readConnection.prepareStatement("""
-                SELECT a.owner_key, a.balance_minor, p.player_name
-                FROM aethereco_accounts a
-                LEFT JOIN aethereco_player_prefs p ON p.player_uuid = a.owner_key
-                WHERE a.account_type = ? AND a.currency_key = ? AND a.balance_minor > 0
-                ORDER BY a.balance_minor DESC, a.owner_key ASC
-                LIMIT ?
-                """)) {
-            ps.setInt(1, AccountType.PLAYER.ordinal());
-            ps.setString(2, spec.id().key());
-            ps.setInt(3, BALTOP_MAX_ENTRIES);
-            try (var rs = ps.executeQuery()) {
+        try {
+            psLeaderboard.setInt(1, AccountType.PLAYER.ordinal());
+            psLeaderboard.setString(2, spec.id().key());
+            psLeaderboard.setInt(3, BALTOP_MAX_ENTRIES);
+            try (var rs = psLeaderboard.executeQuery()) {
                 while (rs.next()) {
-                    UUID uuid;
-                    try {
-                        uuid = UUID.fromString(rs.getString(1));
-                    } catch (IllegalArgumentException ignored) {
-                        continue;
-                    }
+                    UUID uuid = SqliteKeyCodec.readUuid(rs, 1);
+                    if (uuid == null) continue;
                     long bal = rs.getLong(2);
                     String name = resolveName(uuid, rs.getString(3));
                     out.add(new Balance(uuid, name, bal));
@@ -214,33 +245,27 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
         List<LedgerEntry> out = new ArrayList<>(limit);
         TxChannel[] channels = TxChannel.values();
         AccountType[] types = AccountType.values();
-        try (PreparedStatement ps = readConnection.prepareStatement("""
-                SELECT seq_id, tx_id, ts_ms, channel, account_type, owner_key, currency_key,
-                       delta_minor, balance_after, actor_uuid, note
-                FROM aethereco_ledger
-                WHERE account_type = ? AND owner_key = ?
-                ORDER BY ts_ms DESC, seq_id DESC
-                LIMIT ? OFFSET ?
-                """)) {
-            ps.setInt(1, AccountType.PLAYER.ordinal());
-            ps.setString(2, playerUuid.toString());
-            ps.setInt(3, limit);
-            ps.setInt(4, offset);
-            try (var rs = ps.executeQuery()) {
+        try {
+            psHistory.setInt(1, AccountType.PLAYER.ordinal());
+            SqliteKeyCodec.bindUuid(psHistory, 2, playerUuid);
+            psHistory.setInt(3, limit);
+            psHistory.setInt(4, offset);
+            try (var rs = psHistory.executeQuery()) {
                 while (rs.next()) {
                     int chOrd = rs.getInt(4);
                     int typeOrd = rs.getInt(5);
                     if (chOrd < 0 || chOrd >= channels.length || typeOrd < 0 || typeOrd >= types.length) continue;
                     var specOpt = currencies.find(rs.getString(7));
                     if (specOpt.isEmpty()) continue;
-                    String actorRaw = rs.getString(10);
-                    UUID actor = actorRaw != null && !actorRaw.isBlank() ? UUID.fromString(actorRaw) : null;
+                    UUID txId = SqliteKeyCodec.readUuid(rs, 2);
+                    if (txId == null) continue;
+                    UUID actor = SqliteKeyCodec.readUuid(rs, 10);
                     out.add(new LedgerEntry(
                             rs.getLong(1),
-                            UUID.fromString(rs.getString(2)),
+                            txId,
                             rs.getLong(3),
                             channels[chOrd],
-                            new AccountId(types[typeOrd], rs.getString(6)),
+                            new AccountId(types[typeOrd], SqliteKeyCodec.readOwnerKey(rs, 6)),
                             specOpt.get().id(),
                             rs.getLong(8),
                             rs.getLong(9),
@@ -289,6 +314,14 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
         leaderboardCache.remove(currency.ordinal());
     }
 
+    private static void closeQuietly(@Nullable AutoCloseable resource) {
+        if (resource == null) return;
+        try {
+            resource.close();
+        } catch (Exception ignored) {
+        }
+    }
+
     @Override
     public void close() {
         reader.shutdown();
@@ -297,9 +330,10 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
-        try {
-            readConnection.close();
-        } catch (SQLException ignored) {
-        }
+        closeQuietly(psHistory);
+        closeQuietly(psLeaderboard);
+        closeQuietly(psMacroHourly);
+        closeQuietly(psSupplyLimbs);
+        closeQuietly(readConnection);
     }
 }

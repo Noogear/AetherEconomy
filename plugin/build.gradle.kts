@@ -12,6 +12,7 @@ repositories {
 java.toolchain.languageVersion.set(JavaLanguageVersion.of(25))
 
 dependencies {
+    compileOnly("com.aether:aether-database:1.0.0")
     compileOnly("com.aether:aether-economy:1.0.0")
     compileOnly("com.aether:aether-runtime:1.0.0")
     compileOnly("com.aether:aether-text:1.0.0")
@@ -19,6 +20,7 @@ dependencies {
     compileOnly("com.github.ben-manes.caffeine:caffeine:3.2.3")
     compileOnly("io.papermc.paper:paper-api:26.3.build.273-stable")
 
+    testImplementation("com.aether:aether-database:1.0.0")
     testImplementation("com.aether:aether-economy:1.0.0")
     testImplementation("com.aether:aether-runtime:1.0.0")
     testImplementation("com.aether:aether-text:1.0.0")

@@ -19,6 +19,7 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.server.ServiceRegisterEvent;
@@ -114,6 +115,13 @@ public final class AetherEconomyPlugin extends JavaPlugin implements Listener {
             ledger.onPlayerJoin(online.getUniqueId(), online.getName());
         }
         papiHandle = EconomyPlaceholders.register(this, ledger, reports);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onAsyncPlayerPreLogin(AsyncPlayerPreLoginEvent event) {
+        if (ledger != null && event.getLoginResult() == AsyncPlayerPreLoginEvent.Result.ALLOWED) {
+            ledger.preloadPlayer(event.getUniqueId(), event.getName());
+        }
     }
 
     @EventHandler(priority = EventPriority.LOWEST)

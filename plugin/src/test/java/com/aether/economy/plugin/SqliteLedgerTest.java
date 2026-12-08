@@ -11,7 +11,10 @@ import com.aether.economy.ledger.TxChannel;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.math.BigInteger;
 import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -131,6 +134,129 @@ class SqliteLedgerTest {
         try (var ledger = open(Long.MAX_VALUE)) {
             assertEquals(100, ledger.balanceMinor(player, coins));
         }
+    }
+
+    @Test
+    void binaryV2SchemaWritesOnlyDirtyCurrenciesAndExactSupplySurvivesRestartAboveLongMax() throws Exception {
+        Path db = directory.resolve("economy.db");
+        var p1 = AccountId.player(UUID.randomUUID());
+        var p2 = AccountId.player(UUID.randomUUID());
+        try (var ledger = open(Long.MAX_VALUE)) {
+            assertTrue(ledger.executeAtomic(transfer(leg(mint, -Long.MAX_VALUE), leg(p1, Long.MAX_VALUE))).success());
+            assertTrue(ledger.executeAtomic(transfer(leg(mint, -Long.MAX_VALUE), leg(p2, Long.MAX_VALUE))).success());
+            assertTrue(ledger.executeAtomic(transfer(leg(p1, -7), leg(sink, 7))).success());
+            BigInteger expected = BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.TWO).subtract(BigInteger.valueOf(7));
+            assertEquals(expected, ledger.exactCirculatingSupply(coins));
+            assertEquals(Long.MAX_VALUE, ledger.macroSnapshot(coins).circulatingSupplyMinor());
+            ledger.flush().join();
+        }
+        try (var conn = DriverManager.getConnection("jdbc:sqlite:" + db.toAbsolutePath());
+             var st = conn.createStatement()) {
+            try (var rs = st.executeQuery("PRAGMA user_version")) {
+                assertTrue(rs.next());
+                assertEquals(SqliteKeyCodec.SCHEMA_VERSION, rs.getInt(1));
+            }
+            try (var rs = st.executeQuery("SELECT typeof(owner_key), length(owner_key) FROM aethereco_accounts LIMIT 1")) {
+                assertTrue(rs.next());
+                assertEquals("blob", rs.getString(1));
+                assertEquals(16, rs.getInt(2));
+            }
+            // Only dirty currency ("coins") was persisted; untouched "dust" has 0 rows
+            try (var rs = st.executeQuery("SELECT COUNT(*) FROM aethereco_accounts WHERE currency_key = 'dust'")) {
+                assertTrue(rs.next());
+                assertEquals(0, rs.getInt(1));
+            }
+        }
+        BigInteger expected = BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.TWO).subtract(BigInteger.valueOf(7));
+        // Restart must not hit SQLite 64-bit SUM() integer overflow
+        try (var ledger = open(Long.MAX_VALUE);
+             var standaloneReports = new SqliteEconomyReports(db, new CurrencyRegistry(List.of(
+                     new CurrencySpec(coins, "Coins", "", 2, 0, Long.MAX_VALUE, true, true, 0, true, null),
+                     new CurrencySpec(dust, "Dust", "", 0, 0, Long.MAX_VALUE, false, false, 0, false, null))))) {
+            assertEquals(expected, ledger.exactCirculatingSupply(coins));
+            assertEquals(Long.MAX_VALUE, ledger.macroSnapshot(coins).circulatingSupplyMinor());
+            var snap = standaloneReports.snapshot(coins, Instant.EPOCH).toCompletableFuture().join();
+            assertEquals(expected, snap.supply());
+        }
+    }
+
+    @Test
+    void defaultBalanceAccountTracksExactCirculatingSupplyAcrossFlushAndRestart() throws Exception {
+        Path db = directory.resolve("default_bal.db");
+        var registry = new CurrencyRegistry(List.of(
+                new CurrencySpec(coins, "Coins", "", 2, 10_000L, Long.MAX_VALUE, true, true, 0, true, null)));
+        var newcomer = AccountId.player(UUID.randomUUID());
+        try (var ledger = new SqliteLedger(db, registry, Logger.getLogger("test"));
+             var reports = new SqliteEconomyReports(db, registry, ledger)) {
+            ledger.onPlayerJoin(UUID.fromString(newcomer.ownerKey()), "Newbie");
+            assertEquals(10_000L, ledger.balanceMinor(newcomer, coins));
+            assertEquals(BigInteger.ZERO, ledger.exactCirculatingSupply(coins));
+
+            assertTrue(ledger.executeAtomic(transfer(leg(newcomer, -100), leg(sink, 100))).success());
+            assertEquals(9_900L, ledger.balanceMinor(newcomer, coins));
+            assertEquals(BigInteger.valueOf(9_900L), ledger.exactCirculatingSupply(coins));
+            assertEquals(BigInteger.valueOf(9_900L), reports.snapshot(coins, Instant.EPOCH).toCompletableFuture().join().supply());
+
+            assertTrue(ledger.executeAtomic(transfer(leg(newcomer, -50), leg(sink, 50))).success());
+            assertEquals(BigInteger.valueOf(9_850L), ledger.exactCirculatingSupply(coins));
+        }
+        try (var ledger = new SqliteLedger(db, registry, Logger.getLogger("test"))) {
+            assertEquals(9_850L, ledger.balanceMinor(newcomer, coins));
+            assertEquals(BigInteger.valueOf(9_850L), ledger.exactCirculatingSupply(coins));
+            assertTrue(ledger.executeAtomic(transfer(leg(newcomer, -25), leg(sink, 25))).success());
+            assertEquals(BigInteger.valueOf(9_825L), ledger.exactCirculatingSupply(coins));
+        }
+    }
+
+    @Test
+    void preloadPlayerPromotesWithoutLosingConcurrentOfflineMutation() throws Exception {
+        UUID uid = UUID.randomUUID();
+        AccountId acc = AccountId.player(uid);
+        try (var ledger = open(Long.MAX_VALUE)) {
+            ledger.preloadPlayer(uid, "Alice");
+            // Concurrent offline transfer between AsyncPlayerPreLoginEvent and PlayerJoinEvent
+            assertTrue(ledger.executeAtomic(transfer(leg(mint, -250), leg(acc, 250))).success());
+            // Redundant preload must never overwrite live state
+            ledger.preloadPlayer(uid, "Alice");
+            ledger.onPlayerJoin(uid, "Alice");
+            assertEquals(250L, ledger.balanceMinor(acc, coins));
+            assertEquals("Alice", ledger.cachedPlayerName(uid));
+        }
+    }
+
+    @Test
+    void bloomFilterAndSupplyCounterPreserveExactInvariants() {
+        var bloom = new TxIdBloomFilter();
+        var added = new ArrayList<UUID>(5_000);
+        for (int i = 0; i < 5_000; i++) {
+            UUID id = UUID.randomUUID();
+            added.add(id);
+            bloom.add(id);
+        }
+        for (UUID id : added) {
+            assertTrue(bloom.mightContain(id), "Bloom filter must never have false negatives");
+        }
+        int fp = 0;
+        for (int i = 0; i < 10_000; i++) {
+            if (bloom.mightContain(UUID.randomUUID())) fp++;
+        }
+        assertTrue(fp < 100, "Unexpectedly high false-positive count: " + fp);
+
+        var counter = new ExactSupplyCounter();
+        counter.add(Long.MAX_VALUE);
+        counter.add(Long.MAX_VALUE);
+        counter.add(Long.MAX_VALUE);
+        counter.add(-1L);
+        counter.add(Long.MIN_VALUE);
+        BigInteger expected = BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.valueOf(3))
+                .subtract(BigInteger.ONE)
+                .add(BigInteger.valueOf(Long.MIN_VALUE));
+        assertEquals(expected, counter.toBigInteger());
+        assertEquals(Long.MAX_VALUE, counter.toClampedLong());
+        counter.add(-Long.MAX_VALUE);
+        counter.add(-Long.MAX_VALUE);
+        assertEquals(BigInteger.valueOf(-2L), counter.toBigInteger());
+        assertEquals(-2L, counter.toClampedLong());
     }
 
     public static final class CrashWorker {
