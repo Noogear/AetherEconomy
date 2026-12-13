@@ -47,7 +47,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.Semaphore;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -57,8 +59,8 @@ import java.util.logging.Logger;
  *
  * <p>Key invariants:
  * <ul>
- *   <li>Striped locks (256 {@link ReentrantLock}s acquired in sorted {@link AccountId} order) commit
- *       multi-leg transfers atomically into the hot memory ledger in &lt;50 us with zero disk blocking.</li>
+ *   <li>Striped locks (256 {@link ReentrantLock}s acquired in ascending stripe order) commit
+ *       multi-leg transfers atomically into the hot memory ledger without waiting for fsync.</li>
  *   <li>Virtual {@link AccountType#SYSTEM_MINT} and {@link AccountType#TAX_SINK} accounts are NEVER
  *       accumulated as 64-bit balances in {@code aethereco_accounts} (eliminating 64-bit overflow bricking
  *       and hot-row write amplification); issuance, sinks, and P2P volume feed O(1) memory counters and
@@ -97,7 +99,7 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
             .build();
     /**
      * Lock-free scalable Bloom filter covering all persisted non-coalesced {@code tx_id} rows
-     * (bootstrapped on startup + updated before queueing new writes) so fresh transactions skip
+     * (bootstrapped on startup + updated after commit) so fresh transactions skip
      * synchronous SQLite idempotency lookups inside the striped lock with zero false negatives.
      */
     private final TxIdBloomFilter persistedTxBloom = new TxIdBloomFilter();
@@ -108,9 +110,7 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
 
     /** O(1) exact arbitrary-precision circulating supply and 24h flow counters per currency ordinal. */
     private final ExactSupplyCounter[] circulatingSupply;
-    private final LongAdder[][] mint24h;
-    private final LongAdder[][] sink24h;
-    private final LongAdder[][] p2p24h;
+    private final HourlyFlows[][] flows;
 
     private volatile @Nullable IslandRoutingPolicyProvider routingPolicy;
 
@@ -123,15 +123,33 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
     private final PreparedStatement psUpsertMacroHourly;
     private final PreparedStatement psUpsertPlayerName;
     private final PreparedStatement psUpsertPlayerPref;
-    private final PreparedStatement psReadAccount;
+    private final AccountReader[] readers = new AccountReader[4];
+
+    private record AccountReader(Connection connection, PreparedStatement statement) implements AutoCloseable {
+        @Override public synchronized void close() {
+            closeQuietly(statement);
+            closeQuietly(connection);
+        }
+    }
     private final PreparedStatement psReadIdempotency;
     private final Object readLock = new Object();
-    private final BlockingQueue<WriteOp> writeQueue = new LinkedBlockingQueue<>();
+    private static final VarHandle BALANCE = MethodHandles.arrayElementVarHandle(long[].class);
+    private final BlockingQueue<WriteOp> writeQueue;
+    private final Semaphore slots;
+    private final java.util.concurrent.locks.ReentrantReadWriteLock admission =
+            new java.util.concurrent.locks.ReentrantReadWriteLock();
+    private volatile Throwable writerFailure;
+    private volatile long completedBatches;
+    // A quit can demote even an online account before the writer commits.
+    private final ConcurrentHashMap<AccountId, AccountState> pins = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, CachedTx> pendingTxs = new ConcurrentHashMap<>();
+    private final ReentrantLock[] txLocks = new ReentrantLock[LOCK_STRIPES];
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Thread writerThread;
 
     private static final class AccountState {
         final long[] balances;
+        int pendingWrites;
         long persistedMask;
         boolean @Nullable [] extraPersisted;
 
@@ -219,25 +237,26 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
     }
 
     public SqliteLedger(Path databasePath, CurrencyRegistry registry, Logger logger) throws IOException, SQLException {
+        this(databasePath, registry, logger, 131_072);
+    }
+
+    SqliteLedger(Path databasePath, CurrencyRegistry registry, Logger logger, int capacity) throws IOException, SQLException {
+        this.writeQueue = new LinkedBlockingQueue<>(capacity);
+        this.slots = new Semaphore(capacity);
         this.databasePath = Objects.requireNonNull(databasePath, "databasePath");
         this.registry = Objects.requireNonNull(registry, "registry");
         this.logger = Objects.requireNonNull(logger, "logger");
         for (int i = 0; i < LOCK_STRIPES; i++) {
+            txLocks[i] = new ReentrantLock();
             stripes[i] = new ReentrantLock();
         }
         int curCount = registry.size();
         int chanCount = TxChannel.values().length;
         this.circulatingSupply = new ExactSupplyCounter[curCount];
-        this.mint24h = new LongAdder[curCount][chanCount];
-        this.sink24h = new LongAdder[curCount][chanCount];
-        this.p2p24h = new LongAdder[curCount][chanCount];
+        this.flows = new HourlyFlows[curCount][chanCount];
         for (int c = 0; c < curCount; c++) {
             circulatingSupply[c] = new ExactSupplyCounter();
-            for (int ch = 0; ch < chanCount; ch++) {
-                mint24h[c][ch] = new LongAdder();
-                sink24h[c][ch] = new LongAdder();
-                p2p24h[c][ch] = new LongAdder();
-            }
+            Arrays.setAll(flows[c], _ -> new HourlyFlows());
         }
 
         if (databasePath.getParent() != null) {
@@ -253,7 +272,6 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
         PreparedStatement upsertMacro = null;
         PreparedStatement upsertName = null;
         PreparedStatement upsertPref = null;
-        PreparedStatement readAccount = null;
         PreparedStatement readIdem = null;
         try {
             initSchema();
@@ -295,14 +313,22 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
                     ON CONFLICT(player_uuid) DO UPDATE SET player_name = excluded.player_name,
                         pay_blocked = excluded.pay_blocked, updated_at_ms = excluded.updated_at_ms
                     """);
-            readAccount = readConnection.prepareStatement(
-                    "SELECT currency_key, balance_minor FROM aethereco_accounts WHERE account_type = ? AND owner_key = ?");
+            for (int i = 0; i < readers.length; i++) {
+                Connection connection = openConnection(true);
+                try {
+                    readers[i] = new AccountReader(connection, connection.prepareStatement(
+                            "SELECT currency_key, balance_minor FROM aethereco_accounts WHERE account_type = ? AND owner_key = ?"));
+                } catch (SQLException failure) {
+                    closeQuietly(connection);
+                    throw failure;
+                }
+            }
             readIdem = readConnection.prepareStatement(
                     "SELECT fingerprint, post_balances FROM aethereco_tx_idempotency WHERE tx_id = ?");
             bootstrapCountersAndPrefs();
         } catch (SQLException ex) {
             closeQuietly(readIdem);
-            closeQuietly(readAccount);
+            for (var reader : readers) closeQuietly(reader);
             closeQuietly(upsertPref);
             closeQuietly(upsertName);
             closeQuietly(upsertMacro);
@@ -321,12 +347,17 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
         this.psUpsertMacroHourly = upsertMacro;
         this.psUpsertPlayerName = upsertName;
         this.psUpsertPlayerPref = upsertPref;
-        this.psReadAccount = readAccount;
         this.psReadIdempotency = readIdem;
         this.writerThread = Thread.ofPlatform()
                 .daemon(true)
                 .name("AetherEconomy-WAL-Writer")
-                .start(this::writerLoop);
+                .start(() -> {
+                    try {
+                        writerLoop();
+                    } finally {
+                        closeConnections();
+                    }
+                });
     }
 
     private Connection openConnection(boolean readOnly) throws SQLException {
@@ -442,9 +473,9 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
             }
         }
         // Load last 24h macro hourly aggregates into O(1) counters
-        long minHour = (System.currentTimeMillis() / 3_600_000L) - 24L;
+        long minHour = (System.currentTimeMillis() / 3_600_000L) - 23L;
         try (var ps = readConnection.prepareStatement("""
-                SELECT currency_key, channel, mint_minor, sink_minor, p2p_volume_minor
+                SELECT currency_key, channel, mint_minor, sink_minor, p2p_volume_minor, bucket_hour
                 FROM aethereco_macro_hourly
                 WHERE bucket_hour >= ?
                 """)) {
@@ -456,9 +487,8 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
                     int ch = rs.getInt(2);
                     if (specOpt.isPresent() && ch >= 0 && ch < channels.length) {
                         int c = specOpt.get().id().ordinal();
-                        mint24h[c][ch].add(clampedLong(rs.getString(3)));
-                        sink24h[c][ch].add(clampedLong(rs.getString(4)));
-                        p2p24h[c][ch].add(clampedLong(rs.getString(5)));
+                        flows[c][ch].add(rs.getLong(6), clampedLong(rs.getString(3)),
+                                clampedLong(rs.getString(4)), clampedLong(rs.getString(5)));
                     }
                 }
             }
@@ -517,66 +547,39 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
             playerNames.put(uuid, name);
         }
         AccountId account = AccountId.player(uuid);
-        if (residentBalances.containsKey(account) || offlineCache.getIfPresent(account) != null) {
-            return;
-        }
-        AccountState loaded = loadOrCreateBalances(account);
+        withAccountLock(account, () -> getOrLoadMutableLocked(account));
+    }
+
+    public void onPlayerJoin(UUID uuid, String name) {
+        if (closed.get()) return;
+        if (name != null && !name.isBlank()) playerNames.put(uuid, name);
+        AccountId account = AccountId.player(uuid);
+        withAccountLock(account, () -> {
+            onlinePlayers.add(uuid);
+            AccountState state = getOrLoadMutableLocked(account);
+            residentBalances.put(account, state);
+            offlineCache.invalidate(account);
+            return state;
+        });
+        enqueuePlayerPref(uuid, name, null);
+    }
+
+    <T> T withAccountLock(AccountId account, java.util.function.Supplier<T> work) {
         ReentrantLock lock = stripeFor(account);
         lock.lock();
         try {
-            if (!residentBalances.containsKey(account)) {
-                offlineCache.asMap().putIfAbsent(account, loaded);
-            }
+            return work.get();
         } finally {
             lock.unlock();
         }
     }
 
-    public void onPlayerJoin(UUID uuid, String name) {
-        onlinePlayers.add(uuid);
-        if (name != null && !name.isBlank()) {
-            playerNames.put(uuid, name);
-        }
-        AccountId account = AccountId.player(uuid);
-        if (!residentBalances.containsKey(account)) {
-            boolean promoted = false;
-            ReentrantLock lock = stripeFor(account);
-            lock.lock();
-            try {
-                if (residentBalances.containsKey(account)) {
-                    promoted = true;
-                } else {
-                    AccountState cached = offlineCache.asMap().remove(account);
-                    if (cached != null) {
-                        residentBalances.put(account, cached);
-                        promoted = true;
-                    }
-                }
-            } finally {
-                lock.unlock();
-            }
-            if (!promoted) {
-                AccountState loaded = loadOrCreateBalances(account);
-                lock.lock();
-                try {
-                    if (!residentBalances.containsKey(account)) {
-                        AccountState cached = offlineCache.asMap().remove(account);
-                        residentBalances.put(account, cached != null ? cached : loaded);
-                    }
-                } finally {
-                    lock.unlock();
-                }
-            }
-        }
-        enqueuePlayerPref(uuid, name, null);
-    }
-
     public void onPlayerQuit(UUID uuid) {
-        onlinePlayers.remove(uuid);
         AccountId account = AccountId.player(uuid);
         ReentrantLock lock = stripeFor(account);
         lock.lock();
         try {
+            onlinePlayers.remove(uuid);
             AccountState current = residentBalances.remove(account);
             if (current != null) {
                 offlineCache.put(account, current);
@@ -595,19 +598,14 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
     }
 
     public boolean togglePayBlocked(UUID uuid, String name) {
-        boolean blocked;
-        if (payBlockedPlayers.contains(uuid)) {
-            payBlockedPlayers.remove(uuid);
-            blocked = false;
-        } else {
-            payBlockedPlayers.add(uuid);
-            blocked = true;
-        }
-        if (name != null && !name.isBlank()) {
-            playerNames.put(uuid, name);
-        }
-        enqueuePlayerPref(uuid, name, blocked);
-        return blocked;
+        return withAccountLock(AccountId.player(uuid), () -> {
+            boolean blocked = !payBlockedPlayers.contains(uuid);
+            enqueuePlayerPref(uuid, name, blocked);
+            if (blocked) payBlockedPlayers.add(uuid);
+            else payBlockedPlayers.remove(uuid);
+            if (name != null && !name.isBlank()) playerNames.put(uuid, name);
+            return blocked;
+        });
     }
 
     // ------------------------------------------------------------------ EconomyLedgerService
@@ -636,20 +634,10 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
         }
         int ord = spec.id().ordinal();
         AccountState state = residentBalances.get(account);
-        if (state != null) {
-            return state.balances[ord];
-        }
-        state = offlineCache.getIfPresent(account);
-        if (state != null) {
-            return state.balances[ord];
-        }
-        AccountState loaded = loadOrCreateBalances(account);
-        if (shouldStayResident(account)) {
-            AccountState existing = residentBalances.putIfAbsent(account, loaded);
-            return (existing != null ? existing : loaded).balances[ord];
-        }
-        AccountState existing = offlineCache.asMap().putIfAbsent(account, loaded);
-        return (existing != null ? existing : loaded).balances[ord];
+        if (state == null) state = pins.get(account);
+        if (state == null) state = offlineCache.getIfPresent(account);
+        if (state == null) state = withAccountLock(account, () -> getOrLoadMutableLocked(account));
+        return (long) BALANCE.getVolatile(state.balances, ord);
     }
 
     /** O(1) exact arbitrary-precision circulating supply (never overflows signed 64-bit). */
@@ -660,13 +648,13 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
 
     @Override
     public TransferReceipt executeAtomic(MultiLegTransfer transfer) {
-        return applyInMemory(transfer, null);
+        return applyInMemory(transfer, null, null);
     }
 
     @Override
     public CompletionStage<TransferReceipt> submit(MultiLegTransfer transfer) {
         CompletableFuture<TransferReceipt> durable = new CompletableFuture<>();
-        TransferReceipt immediate = applyInMemory(transfer, durable);
+        TransferReceipt immediate = applyInMemory(transfer, durable, null);
         if (!immediate.success() || durable.isDone()) {
             durable.complete(immediate);
         }
@@ -680,7 +668,9 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
             return CompletableFuture.failedFuture(new IllegalStateException("Ledger is closed"));
         }
         CompletableFuture<T> future = new CompletableFuture<>();
-        writeQueue.offer(new TransactOp<>(work, future));
+        if (!enqueue(new TransactOp<>(work, future))) {
+            future.completeExceptionally(new IllegalStateException("Ledger unavailable", writerFailure));
+        }
         return future;
     }
 
@@ -693,15 +683,17 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
         long p2pTotal = 0L;
         TxChannel[] allChannels = TxChannel.values();
         EnumMap<TxChannel, MacroSnapshot.ChannelFlow> byChan = new EnumMap<>(TxChannel.class);
+        long hour = System.currentTimeMillis() / 3_600_000L;
         for (int i = 0; i < allChannels.length; i++) {
-            long m = mint24h[c][i].sum();
-            long s = sink24h[c][i].sum();
-            long p = p2p24h[c][i].sum();
+            var flow = flows[c][i].snapshot(hour);
+            long m = flow.mintMinor();
+            long s = flow.sinkMinor();
+            long p = flow.p2pMinor();
             if (m != 0L || s != 0L || p != 0L) {
-                mintTotal += m;
-                sinkTotal += s;
-                p2pTotal += p;
-                byChan.put(allChannels[i], new MacroSnapshot.ChannelFlow(m, s, p));
+                mintTotal = saturatingAdd(mintTotal, m);
+                sinkTotal = saturatingAdd(sinkTotal, s);
+                p2pTotal = saturatingAdd(p2pTotal, p);
+                byChan.put(allChannels[i], flow);
             }
         }
         return new MacroSnapshot(spec.id(), circulatingSupply[c].toClampedLong(), mintTotal, sinkTotal, p2pTotal, byChan);
@@ -710,19 +702,19 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
     /** Flushes all pending WAL writes synchronously; useful for graceful shutdown or tests. */
     public CompletableFuture<Void> flush() {
         CompletableFuture<Void> done = new CompletableFuture<>();
-        if (closed.get()) {
-            done.complete(null);
-            return done;
+        if (!enqueue(new FlushOp(done))) {
+            done.completeExceptionally(new IllegalStateException("Ledger unavailable", writerFailure));
         }
-        writeQueue.offer(new FlushOp(done));
         return done;
     }
 
     // ------------------------------------------------------------------ core atomic execution
 
-    private TransferReceipt applyInMemory(MultiLegTransfer transfer, @Nullable CompletableFuture<TransferReceipt> durableFuture) {
+    private TransferReceipt applyInMemory(MultiLegTransfer transfer,
+                                          @Nullable CompletableFuture<TransferReceipt> durableFuture,
+                                          @Nullable Transaction stage) {
         Objects.requireNonNull(transfer, "transfer");
-        if (closed.get()) {
+        if (stage == null && !accepting()) {
             return TransferReceipt.rejected(transfer.txId(), EconomyError.STORAGE_UNAVAILABLE);
         }
 
@@ -761,23 +753,20 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
 
         // 2. Idempotency check (fast memory cache + cold DB check)
         int fp = fingerprint(transfer);
-        CachedTx cached = recentTxs.getIfPresent(transfer.txId());
-        if (cached != null) {
-            TransferReceipt res = cached.fingerprint() == fp
-                    ? cached.receipt()
-                    : TransferReceipt.rejected(transfer.txId(), EconomyError.TRANSACTION_ID_CONFLICT);
-            if (durableFuture != null) durableFuture.complete(res);
-            return res;
-        }
-
-        // 3. Acquire striped locks in strictly ascending stripe index order (deadlock-free)
         int[] lockIndices = sortedUniqueStripes(uniqueRealAccounts);
-        for (int stripeIdx : lockIndices) {
-            stripes[stripeIdx].lock();
+        ReentrantLock txLock = txLocks[transfer.txId().hashCode() & (LOCK_STRIPES - 1)];
+        if (stage == null) {
+            for (int index : lockIndices) stripes[index].lock();
+            txLock.lock();
+        } else {
+            for (int index : lockIndices) stage.hold(stripes[index]);
+            stage.hold(txLock);
         }
         try {
-            // Re-check idempotency inside lock (only hit SQLite when Bloom filter indicates a possible persisted row)
-            CachedTx lockedCached = recentTxs.getIfPresent(transfer.txId());
+            CachedTx lockedCached = stage == null ? null : stage.receipts.get(transfer.txId());
+            CachedTx pending = pendingTxs.get(transfer.txId());
+            if (lockedCached == null) lockedCached = pending;
+            if (lockedCached == null) lockedCached = recentTxs.getIfPresent(transfer.txId());
             if (lockedCached == null && persistedTxBloom.mightContain(transfer.txId())) {
                 lockedCached = lookupPersistedTx(transfer.txId());
                 if (lockedCached != null) {
@@ -788,7 +777,17 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
                 TransferReceipt res = lockedCached.fingerprint() == fp
                         ? lockedCached.receipt()
                         : TransferReceipt.rejected(transfer.txId(), EconomyError.TRANSACTION_ID_CONFLICT);
-                if (durableFuture != null) durableFuture.complete(res);
+                if (res.success() && pending != null) {
+                    if (stage != null) throw new IllegalStateException("Transaction pending WAL commit");
+                    if (durableFuture != null) {
+                        flush().whenComplete((ignored, failure) -> {
+                            if (failure == null) durableFuture.complete(res);
+                            else durableFuture.completeExceptionally(failure);
+                        });
+                    }
+                } else if (durableFuture != null) {
+                    durableFuture.complete(res);
+                }
                 return res;
             }
 
@@ -796,7 +795,7 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
             Map<AccountId, AccountState> liveMap = new LinkedHashMap<>(uniqueRealAccounts.size() * 2);
             Map<AccountId, long[]> workingMap = new LinkedHashMap<>(uniqueRealAccounts.size() * 2);
             for (AccountId acc : uniqueRealAccounts) {
-                AccountState live = getOrLoadMutableLocked(acc);
+                AccountState live = stage == null ? getOrLoadMutableLocked(acc) : stage.account(acc);
                 liveMap.put(acc, live);
                 workingMap.put(acc, live.balances.clone());
             }
@@ -858,13 +857,12 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
                 }
             }
 
-            // 5. Commit atomically to hot memory + O(1) exact supply & macro counters (dirty-currency mask only)
+            // Capture the dirty currencies without mutating the live accounts.
             Map<AccountId, AccountDirty> snapshotsForDisk = new HashMap<>(workingMap.size() * 2);
             for (var entry : workingMap.entrySet()) {
                 AccountId acc = entry.getKey();
                 long[] next = entry.getValue();
-                AccountState state = liveMap.get(acc);
-                long[] live = state.balances;
+                long[] live = liveMap.get(acc).balances;
                 long dirtyMask = 0L;
                 boolean[] extraDirty = null;
                 for (int c = 0; c < curCount; c++) {
@@ -877,43 +875,105 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
                             }
                             extraDirty[c - 64] = true;
                         }
-                        if (state.isPersisted(c)) {
-                            circulatingSupply[c].add(next[c] - live[c]);
-                        } else {
-                            state.markPersisted(c);
-                            circulatingSupply[c].add(next[c]);
-                        }
                     }
                 }
-                System.arraycopy(next, 0, live, 0, curCount);
                 if (dirtyMask != 0L || extraDirty != null) {
                     snapshotsForDisk.put(acc, new AccountDirty(next, dirtyMask, extraDirty));
                 }
             }
 
-            int chanIdx = transfer.channel().ordinal();
-            for (int c = 0; c < curCount; c++) {
-                if (mintByCur[c] > 0L) mint24h[c][chanIdx].add(mintByCur[c]);
-                if (sinkByCur[c] > 0L) sink24h[c][chanIdx].add(sinkByCur[c]);
-                if (p2pByCur[c] > 0L) p2p24h[c][chanIdx].add(p2pByCur[c]);
-            }
-
             TransferReceipt receipt = TransferReceipt.ok(transfer.txId(), postBalances);
-            if (!transfer.coalesceAuditLog()) {
-                // Volatile publish into Bloom filter BEFORE enqueueing persistence guarantees zero false negatives
-                persistedTxBloom.add(transfer.txId());
+            PersistTransfer write = new PersistTransfer(transfer, System.currentTimeMillis(), snapshotsForDisk,
+                    mintByCur, sinkByCur, p2pByCur, durableFuture, receipt);
+            CachedTx cached = new CachedTx(fp, receipt);
+            if (stage != null) {
+                stage.writes.add(write);
+                stage.receipts.put(transfer.txId(), cached);
+                snapshotsForDisk.forEach((id, dirty) -> stage.working.put(id,
+                        new AccountState(dirty.balances, 0L, null)));
+            } else {
+                admission.readLock().lock();
+                try {
+                    if (!accepting() || !slots.tryAcquire()) {
+                        return TransferReceipt.rejected(transfer.txId(), EconomyError.STORAGE_UNAVAILABLE);
+                    }
+                    snapshotsForDisk.forEach((id, dirty) -> {
+                        AccountState state = liveMap.get(id);
+                        state.pendingWrites++;
+                        pins.put(id, state);
+                    });
+                    pendingTxs.put(transfer.txId(), cached);
+                    publish(write, liveMap);
+                    writeQueue.add(write);
+                } finally {
+                    admission.readLock().unlock();
+                }
             }
-            recentTxs.put(transfer.txId(), new CachedTx(fp, receipt));
-
-            writeQueue.offer(new PersistTransfer(
-                    transfer, System.currentTimeMillis(), snapshotsForDisk,
-                    mintByCur, sinkByCur, p2pByCur, durableFuture, receipt
-            ));
             return receipt;
         } finally {
-            for (int i = lockIndices.length - 1; i >= 0; i--) {
-                stripes[lockIndices[i]].unlock();
+            if (stage == null) {
+                txLock.unlock();
+                for (int i = lockIndices.length - 1; i >= 0; i--) stripes[lockIndices[i]].unlock();
             }
+        }
+    }
+
+    private void publish(PersistTransfer write, Map<AccountId, AccountState> accounts) {
+        write.updatedRealAccounts().forEach((id, dirty) -> {
+            AccountState state = accounts.get(id);
+            for (int c = 0; c < dirty.balances.length; c++) {
+                long next = dirty.balances[c];
+                long before = state.balances[c];
+                if (next == before) continue;
+                circulatingSupply[c].add(state.isPersisted(c) ? next - before : next);
+                state.markPersisted(c);
+                BALANCE.setRelease(state.balances, c, next);
+            }
+        });
+        int channel = write.transfer().channel().ordinal();
+        for (int i = 0; i < flows.length; i++) {
+            long m = write.mintByCurrency()[i], s = write.sinkByCurrency()[i], v = write.p2pByCurrency()[i];
+            if ((m | s | v) != 0) flows[i][channel].add(write.timestampMs() / 3_600_000L, m, s, v);
+        }
+    }
+
+    private void committed(List<PersistTransfer> transfers) {
+        var counts = new HashMap<AccountId, Integer>();
+        for (var write : transfers) {
+            cacheReceipt(write);
+            for (AccountId account : write.updatedRealAccounts().keySet()) counts.merge(account, 1, Integer::sum);
+        }
+        counts.forEach((account, count) -> withAccountLock(account, () -> {
+            AccountState state = pins.get(account);
+            state.pendingWrites -= count;
+            if (state.pendingWrites == 0) pins.remove(account, state);
+            return null;
+        }));
+    }
+
+    private void cacheReceipt(PersistTransfer write) {
+        UUID id = write.transfer().txId();
+        if (!write.transfer().coalesceAuditLog()) persistedTxBloom.add(id);
+        recentTxs.put(id, new CachedTx(fingerprint(write.transfer()), write.receipt()));
+        pendingTxs.remove(id);
+    }
+
+    public boolean isWriteAvailable() {
+        return accepting() && slots.availablePermits() > 0;
+    }
+
+    private boolean accepting() {
+        return !closed.get() && writerFailure == null;
+    }
+
+    private boolean enqueue(WriteOp op) {
+        admission.readLock().lock();
+        try {
+            if (!accepting() || !slots.tryAcquire()) return false;
+            writeQueue.add(op);
+            return true;
+        } finally {
+            admission.readLock().unlock();
         }
     }
 
@@ -955,6 +1015,7 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
                     writeQueue.drainTo(batch, MAX_BATCH_SIZE - 1);
                 }
 
+                slots.release(batch.size());
                 boolean forceCoalesce = closed.get() || (now - lastCoalesceFlushMs) >= COALESCE_WINDOW_MS;
                 for (WriteOp op : batch) {
                     if (op instanceof FlushOp || op instanceof TransactOp<?>) {
@@ -962,7 +1023,26 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
                         break;
                     }
                 }
-                processBatchWithRetry(batch, coalesceMap, macroHourlyCache, forceCoalesce);
+                try {
+                    if (writerFailure != null) throw new IllegalStateException("Writer failed", writerFailure);
+                    processBatchWithRetry(batch, coalesceMap, macroHourlyCache, forceCoalesce);
+                    completedBatches++;
+                } catch (Throwable failure) {
+                    if (writerFailure == null) {
+                        writerFailure = failure;
+                        logger.log(Level.SEVERE, "WAL persistence failed, rejecting further writes", failure);
+                    }
+                    for (WriteOp op : batch) {
+                        switch (op) {
+                            case PersistTransfer pt -> {
+                                if (pt.durableFuture() != null) pt.durableFuture().completeExceptionally(writerFailure);
+                            }
+                            case TransactOp<?> tx -> tx.future().completeExceptionally(writerFailure);
+                            case FlushOp flush -> flush.done().completeExceptionally(writerFailure);
+                            case PlayerPrefOp ignored -> {}
+                        }
+                    }
+                }
                 if (forceCoalesce) {
                     lastCoalesceFlushMs = System.currentTimeMillis();
                 }
@@ -1011,22 +1091,7 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
         }
 
         // Fold coalesced audit transfers ONCE outside the retry loop so SQL retries never double-count.
-        for (PersistTransfer pt : transfers) {
-            MultiLegTransfer tx = pt.transfer();
-            if (!tx.coalesceAuditLog()) continue;
-            long[] posts = pt.receipt().postBalancesMinor();
-            for (int i = 0; i < tx.legs().size(); i++) {
-                LedgerLeg leg = tx.legs().get(i);
-                CoalesceKey ck = new CoalesceKey(leg.account(), leg.currency().ordinal(), tx.channel());
-                CoalesceBucket b = coalesceMap.computeIfAbsent(ck, _ -> new CoalesceBucket());
-                b.deltaMinor += leg.deltaMinor();
-                b.lastBalanceAfter = posts[i];
-                b.lastTsMs = pt.timestampMs();
-                b.count++;
-                b.lastTxId = tx.txId();
-                b.actorUuid = tx.actorUuid();
-            }
-        }
+        foldAudit(transfers, coalesceMap);
 
         if (!transfers.isEmpty() || !prefs.isEmpty() || (flushCoalesce && !coalesceMap.isEmpty())) {
             SQLException lastErr = null;
@@ -1045,26 +1110,41 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
                 }
             }
             if (ok) {
+                committed(transfers);
                 for (PersistTransfer pt : transfers) {
                     if (pt.durableFuture() != null) {
                         pt.durableFuture().complete(pt.receipt());
                     }
                 }
             } else {
-                logger.log(Level.SEVERE, "Economy WAL batch failed after retries; keeping writer alive", lastErr);
-                for (PersistTransfer pt : transfers) {
-                    if (pt.durableFuture() != null) {
-                        pt.durableFuture().completeExceptionally(lastErr);
-                    }
-                }
+                throw new IllegalStateException("WAL retries exhausted", lastErr);
             }
         }
 
         for (TransactOp<?> to : transacts) {
-            runTransactOp(to);
+            runTransactOp(to, macroHourlyCache);
         }
         for (FlushOp fo : flushes) {
             fo.done().complete(null);
+        }
+    }
+
+    private static void foldAudit(List<PersistTransfer> transfers, Map<CoalesceKey, CoalesceBucket> coalesceMap) {
+        for (PersistTransfer pt : transfers) {
+            MultiLegTransfer tx = pt.transfer();
+            if (!tx.coalesceAuditLog()) continue;
+            long[] posts = pt.receipt().postBalancesMinor();
+            for (int i = 0; i < tx.legs().size(); i++) {
+                LedgerLeg leg = tx.legs().get(i);
+                CoalesceKey ck = new CoalesceKey(leg.account(), leg.currency().ordinal(), tx.channel());
+                CoalesceBucket b = coalesceMap.computeIfAbsent(ck, _ -> new CoalesceBucket());
+                b.deltaMinor += leg.deltaMinor();
+                b.lastBalanceAfter = posts[i];
+                b.lastTsMs = pt.timestampMs();
+                b.count++;
+                b.lastTxId = tx.txId();
+                b.actorUuid = tx.actorUuid();
+            }
         }
     }
 
@@ -1301,27 +1381,70 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
         persistGroup(List.of(), List.of(), coalesceMap, macroHourlyCache, true);
     }
 
-    private <T> void runTransactOp(TransactOp<T> op) {
-        try {
-            T result = op.work().execute(writeConnection, transfer -> {
-                TransferReceipt r = applyInMemory(transfer, null);
-                if (!r.success()) {
-                    throw new com.aether.economy.ledger.LedgerRejected(r);
+    // LedgerWork discovers accounts dynamically. Never wait for a second stripe while
+    // holding another in an unknown order. Abort on contention instead of deadlocking.
+    private final class Transaction implements AutoCloseable {
+        boolean active = true;
+        final List<ReentrantLock> held = new ArrayList<>();
+        final Map<AccountId, AccountState> originals = new HashMap<>();
+        final Map<AccountId, AccountState> working = new HashMap<>();
+        final Map<UUID, CachedTx> receipts = new HashMap<>();
+        final List<PersistTransfer> writes = new ArrayList<>();
+
+        void hold(ReentrantLock lock) {
+            if (lock.isHeldByCurrentThread()) return;
+            if (!lock.tryLock()) throw new IllegalStateException("Concurrent ledger update, retry transaction");
+            held.add(lock);
+        }
+
+        AccountState account(AccountId id) {
+            return working.computeIfAbsent(id, key -> {
+                AccountState state = getOrLoadMutableLocked(key);
+                // A later WAL batch must never overwrite this transaction with an older balance.
+                if (state.pendingWrites != 0) throw new IllegalStateException("Pending WAL write, retry transaction");
+                originals.put(key, state);
+                return state;
+            });
+        }
+
+        @Override public void close() {
+            active = false;
+            for (var lock : held.reversed()) lock.unlock();
+        }
+    }
+
+    private <T> void runTransactOp(TransactOp<T> op, Map<MacroKey, BigInteger[]> macroHourlyCache) {
+        T result;
+        try (Transaction stage = new Transaction()) {
+            result = op.work().execute(writeConnection, transfer -> {
+                if (Thread.currentThread() != writerThread || !stage.active) {
+                    throw new IllegalStateException("Transfer outside active LedgerWork");
                 }
+                TransferReceipt r = applyInMemory(transfer, null, stage);
+                if (!r.success()) throw new com.aether.economy.ledger.LedgerRejected(r);
                 return r;
             });
-            writeConnection.commit();
-            op.future().complete(result);
+            Map<CoalesceKey, CoalesceBucket> audit = new HashMap<>();
+            foldAudit(stage.writes, audit);
+            persistGroup(stage.writes, List.of(), audit, macroHourlyCache, true);
+            for (PersistTransfer write : stage.writes) {
+                publish(write, stage.originals);
+                if (!write.transfer().coalesceAuditLog()) persistedTxBloom.add(write.transfer().txId());
+            }
+            recentTxs.putAll(stage.receipts);
         } catch (Throwable ex) {
             rollbackQuietly();
             op.future().completeExceptionally(ex);
+            return;
         }
+        op.future().complete(result);
     }
 
     // ------------------------------------------------------------------ helpers
 
     private AccountState getOrLoadMutableLocked(AccountId account) {
-        AccountState existing = residentBalances.get(account);
+        AccountState existing = pins.get(account);
+        if (existing == null) existing = residentBalances.get(account);
         if (existing != null) return existing;
         boolean resident = shouldStayResident(account);
         existing = resident ? offlineCache.asMap().remove(account) : offlineCache.getIfPresent(account);
@@ -1345,7 +1468,9 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
         long[] balances = new long[size];
         long persistedMask = 0L;
         boolean[] extraPersisted = null;
-        synchronized (readLock) {
+        AccountReader reader = readers[stripeIndex(account) % readers.length];
+        synchronized (reader) {
+            PreparedStatement psReadAccount = reader.statement();
             try {
                 psReadAccount.setInt(1, account.type().ordinal());
                 SqliteKeyCodec.bindOwnerKey(psReadAccount, 2, account.ownerKey());
@@ -1365,7 +1490,7 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
                     }
                 }
             } catch (SQLException ex) {
-                logger.log(Level.WARNING, "Failed to load account " + account, ex);
+                throw new IllegalStateException("Failed to load account " + account, ex);
             }
         }
         AccountState state = new AccountState(balances, persistedMask, extraPersisted);
@@ -1391,15 +1516,16 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
                         return new CachedTx(fp, TransferReceipt.ok(txId, posts));
                     }
                 }
-            } catch (SQLException ignored) {
+            } catch (SQLException ex) {
+                throw new IllegalStateException("Cannot verify transaction " + txId, ex);
             }
         }
         return null;
     }
 
     private void enqueuePlayerPref(UUID uuid, String name, @Nullable Boolean payBlocked) {
-        if (!closed.get()) {
-            writeQueue.offer(new PlayerPrefOp(uuid, name == null ? "" : name, payBlocked, System.currentTimeMillis()));
+        if (!enqueue(new PlayerPrefOp(uuid, name == null ? "" : name, payBlocked, System.currentTimeMillis()))) {
+            throw new IllegalStateException("Ledger unavailable", writerFailure);
         }
     }
 
@@ -1537,18 +1663,42 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
-            return;
-        }
-        writeQueue.offer(new FlushOp(new CompletableFuture<>()));
+        admission.writeLock().lock();
         try {
-            writerThread.join(10_000L);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
+            if (!closed.compareAndSet(false, true)) return;
+        } finally {
+            admission.writeLock().unlock();
         }
+        if (Thread.currentThread() == writerThread) return;
+        // Large accepted bursts may need multiple group commits. Allow continued progress
+        // while bounding both a stalled writer and the total shutdown duration.
+        long start = System.nanoTime();
+        long lastProgress = start;
+        long observed = completedBatches;
+        try {
+            while (writerThread.isAlive()) {
+                writerThread.join(250);
+                long now = System.nanoTime();
+                if (observed != completedBatches) {
+                    observed = completedBatches;
+                    lastProgress = now;
+                }
+                if (now - lastProgress >= TimeUnit.SECONDS.toNanos(10)
+                        || now - start >= TimeUnit.SECONDS.toNanos(60)) break;
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted during ledger drain", interrupted);
+        }
+        if (writerThread.isAlive()) {
+            throw new IllegalStateException("Ledger drain timed out with " + writeQueue.size() + " queued operations");
+        }
+    }
+
+    private void closeConnections() {
         synchronized (readLock) {
             closeQuietly(psReadIdempotency);
-            closeQuietly(psReadAccount);
+            for (var reader : readers) closeQuietly(reader);
             closeQuietly(readConnection);
         }
         closeQuietly(psUpsertPlayerPref);

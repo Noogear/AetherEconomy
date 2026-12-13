@@ -7,8 +7,6 @@ import com.aether.economy.ledger.CurrencyRegistry;
 import com.aether.economy.ledger.CurrencySpec;
 import com.aether.economy.ledger.EconomyReports;
 import com.aether.economy.ledger.TxChannel;
-import org.bukkit.Bukkit;
-import org.bukkit.OfflinePlayer;
 import org.jetbrains.annotations.Nullable;
 
 import java.math.BigInteger;
@@ -52,6 +50,8 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
     private final PreparedStatement psLeaderboard;
     private final PreparedStatement psHistory;
     private final ConcurrentHashMap<Integer, CachedLeaderboard> leaderboardCache = new ConcurrentHashMap<>();
+
+    private final ConcurrentHashMap<Integer, CompletableFuture<List<Balance>>> refreshes = new ConcurrentHashMap<>();
 
     private record CachedLeaderboard(long expiresAtMs, List<Balance> entries) {}
 
@@ -132,7 +132,7 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
         if (rankOneBased < 1) return null;
         CachedLeaderboard cached = leaderboardCache.get(currency.ordinal());
         if (cached == null || System.currentTimeMillis() > cached.expiresAtMs()) {
-            leaderboard(currency, 1); // trigger async refresh
+            if (!refreshes.containsKey(currency.ordinal())) leaderboard(currency, 1);
             if (cached == null) return null;
         }
         int idx = rankOneBased - 1;
@@ -155,11 +155,16 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
         if (cached != null && now < cached.expiresAtMs()) {
             return CompletableFuture.completedFuture(slicePage(cached.entries(), safePage));
         }
-        return CompletableFuture.supplyAsync(() -> {
+        int key = spec.id().ordinal();
+        var pending = refreshes.computeIfAbsent(key, ignored -> CompletableFuture.supplyAsync(() -> {
+            CachedLeaderboard current = leaderboardCache.get(key);
+            if (current != null && System.currentTimeMillis() < current.expiresAtMs()) return current.entries();
             List<Balance> fresh = queryLeaderboard(spec);
-            leaderboardCache.put(spec.id().ordinal(), new CachedLeaderboard(System.currentTimeMillis() + BALTOP_CACHE_TTL_MS, fresh));
-            return slicePage(fresh, safePage);
-        }, reader);
+            leaderboardCache.put(key, new CachedLeaderboard(System.currentTimeMillis() + BALTOP_CACHE_TTL_MS, fresh));
+            return fresh;
+        }, reader));
+        pending.whenComplete((result, failure) -> refreshes.remove(key, pending));
+        return pending.thenApply(entries -> slicePage(entries, safePage));
     }
 
     @Override
@@ -295,18 +300,12 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
             String cached = ledger.cachedPlayerName(uuid);
             if (cached != null && !cached.isBlank()) return cached;
         }
-        if (Bukkit.getServer() != null) {
-            OfflinePlayer op = Bukkit.getOfflinePlayer(uuid);
-            if (op.getName() != null && !op.getName().isBlank()) {
-                return op.getName();
-            }
-        }
         return uuid.toString().substring(0, 8);
     }
 
     private static List<Balance> slicePage(List<Balance> all, int page) {
+        if ((long) (page - 1) * PAGE_SIZE >= all.size()) return List.of();
         int start = (page - 1) * PAGE_SIZE;
-        if (start >= all.size()) return List.of();
         return all.subList(start, Math.min(all.size(), start + PAGE_SIZE));
     }
 

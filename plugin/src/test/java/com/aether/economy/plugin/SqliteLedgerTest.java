@@ -6,6 +6,11 @@ import com.aether.economy.ledger.CurrencyRegistry;
 import com.aether.economy.ledger.CurrencySpec;
 import com.aether.economy.ledger.EconomyError;
 import com.aether.economy.ledger.LedgerLeg;
+import com.aether.economy.ledger.IncomeRequest;
+import com.aether.economy.ledger.EconomyLedgerService;
+import com.aether.economy.ledger.ExpenseRequest;
+import com.aether.economy.ledger.IslandRoutingPolicyProvider;
+import com.aether.economy.ledger.RoutingPlan;
 import com.aether.economy.ledger.MultiLegTransfer;
 import com.aether.economy.ledger.TxChannel;
 import org.junit.jupiter.api.Test;
@@ -18,6 +23,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.logging.Logger;
@@ -271,11 +279,232 @@ class SqliteLedgerTest {
         }
     }
 
+    @Test
+    void rollbackDiscardsBalancesMetricsReceiptsAndSql() throws Exception {
+        var grant = transfer(leg(mint, -50), leg(player, 50));
+        try (var ledger = open(100)) {
+            var before = ledger.macroSnapshot(coins);
+            var failed = ledger.transact((db, tx) -> {
+                try (var sql = db.createStatement()) {
+                    sql.execute("CREATE TABLE doomed (id INTEGER)");
+                    tx.execute(grant);
+                    tx.execute(transfer(leg(player, -20), leg(island, 20)));
+                    assertEquals(0, ledger.balanceMinor(player, coins));
+                    sql.execute("INSERT INTO missing_table VALUES (1)");
+                }
+                return null;
+            });
+            var error = assertThrows(CompletionException.class, () -> failed.toCompletableFuture().join());
+            assertInstanceOf(java.sql.SQLException.class, error.getCause());
+            ledger.flush().join();
+            assertEquals(before, ledger.macroSnapshot(coins));
+            assertEquals(0, ledger.balanceMinor(player, coins));
+            assertEquals(0, ledger.balanceMinor(island, coins));
+            ledger.transact((db, tx) -> {
+                try (var sql = db.createStatement()) {
+                    sql.execute("CREATE TABLE doomed (id INTEGER)");
+                    tx.execute(grant);
+                    tx.execute(grant);
+                    tx.execute(transfer(leg(player, -20), leg(island, 20)));
+                    sql.execute("INSERT INTO doomed VALUES (1)");
+                }
+                return null;
+            }).toCompletableFuture().join();
+            assertEquals(30, ledger.balanceMinor(player, coins));
+            assertEquals(50, ledger.macroSnapshot(coins).totalMint24hMinor());
+        }
+        try (var ledger = open(100);
+             var db = DriverManager.getConnection("jdbc:sqlite:" + ledger.databasePath());
+             var sql = db.createStatement();
+             var rows = sql.executeQuery("SELECT id FROM doomed")) {
+            assertTrue(rows.next());
+            assertEquals(1, rows.getInt(1));
+            assertTrue(ledger.executeAtomic(grant).success());
+            assertEquals(30, ledger.balanceMinor(player, coins));
+            assertEquals(20, ledger.balanceMinor(island, coins));
+            assertEquals(50, ledger.macroSnapshot(coins).totalMint24hMinor());
+        }
+    }
+
+    @Test
+    void evictionBeforeWalCommitKeepsBothUpdatesAndBackpressureRejectsBeforeMutation() throws Exception {
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        UUID uuid = UUID.fromString(player.ownerKey());
+        try (var ledger = open(100, 2)) {
+            var blocked = ledger.transact((db, tx) -> {
+                started.countDown();
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException ex) {
+                    throw new AssertionError(ex);
+                }
+                return true;
+            });
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                var field = SqliteLedger.class.getDeclaredField("offlineCache");
+                field.setAccessible(true);
+                var cache = (com.github.benmanes.caffeine.cache.Cache<?, ?>) field.get(ledger);
+                assertTrue(ledger.executeAtomic(transfer(leg(mint, -40), leg(player, 40))).success());
+                cache.invalidateAll();
+                ledger.preloadPlayer(uuid, "test");
+                assertEquals(40, ledger.balanceMinor(player, coins));
+                assertTrue(ledger.executeAtomic(transfer(leg(player, -5), leg(island, 5))).success());
+                cache.invalidateAll();
+                assertFalse(ledger.isWriteAvailable());
+                assertEquals(EconomyError.STORAGE_UNAVAILABLE,
+                        ledger.executeAtomic(transfer(leg(player, -1), leg(island, 1))).error());
+                assertTrue(ledger.flush().isCompletedExceptionally());
+                assertEquals(35, ledger.balanceMinor(player, coins));
+            } finally {
+                release.countDown();
+            }
+            assertTrue(blocked.toCompletableFuture().join());
+        }
+        try (var ledger = open(100)) {
+            assertEquals(35, ledger.balanceMinor(player, coins));
+            assertEquals(5, ledger.balanceMinor(island, coins));
+        }
+    }
+
+    @Test
+    void hourlyFlowsExpireWhenIdleAndIgnoreDelayedWritesToReusedSlots() {
+        var flow = new HourlyFlows();
+        flow.add(100, 1, 2, 3);
+        flow.add(123, 4, 5, 6);
+        assertEquals(5, flow.snapshot(123).mintMinor());
+        assertEquals(5, flow.snapshot(124).sinkMinor());
+        flow.add(124, 7, 8, 9);
+        flow.add(100, 100, 100, 100);
+        assertEquals(15, flow.snapshot(124).p2pMinor());
+        assertEquals(0, flow.snapshot(148).mintMinor());
+    }
+
+    @Test
+    void failedSecondCurrencyLeavesWalletTreasuryRentAndCallbacksUntouched() throws Exception {
+        UUID owner = UUID.fromString(player.ownerKey());
+        UUID host = UUID.randomUUID();
+        var rent = AccountId.island(host);
+        var callbacks = new java.util.concurrent.atomic.AtomicInteger();
+        try (var ledger = open(100)) {
+            ledger.registerRoutingPolicy(new IslandRoutingPolicyProvider() {
+                @Override public RoutingPlan planIncome(IncomeRequest req, EconomyLedgerService service) {
+                    if (req.currency().equals(coins)) {
+                        return RoutingPlan.allow(UUID.fromString(island.ownerKey()), 30, 15, 5, host,
+                                List.of(leg(mint, -50), leg(island, 30), leg(player, 15), leg(rent, 5)),
+                                callbacks::incrementAndGet);
+                    }
+                    return RoutingPlan.allow(null, 0, req.amountMinor(), 0, null, List.of(
+                            new LedgerLeg(mint, dust, -req.amountMinor(), false, 0),
+                            new LedgerLeg(player, dust, req.amountMinor(), false, 10)), callbacks::incrementAndGet);
+                }
+
+                @Override public RoutingPlan planExpense(ExpenseRequest req, EconomyLedgerService service) {
+                    throw new AssertionError();
+                }
+
+                @Override public long spendableMinor(UUID id, UUID bank, CurrencyId currency, EconomyLedgerService service) {
+                    throw new AssertionError();
+                }
+            });
+            for (var channel : List.of(TxChannel.MINION_AUTO, TxChannel.SELL_CHEST)) {
+                UUID id = UUID.randomUUID();
+                var result = ledger.routeIncomeBatch(List.of(
+                        new IncomeRequest(id, channel, "test", coins, owner, owner, null, null, 50, mint, true, null),
+                        new IncomeRequest(id, channel, "test", dust, owner, owner, null, null, 11, mint, true, null)));
+                assertEquals(EconomyError.CAPACITY, result.receipt().error());
+                assertTrue(result.payouts().isEmpty());
+                assertEquals(0, callbacks.get());
+                assertEquals(0, ledger.balanceMinor(player, coins));
+                assertEquals(0, ledger.balanceMinor(island, coins));
+                assertEquals(0, ledger.balanceMinor(rent, coins));
+                assertEquals(0, ledger.balanceMinor(player, dust));
+            }
+            UUID id = UUID.randomUUID();
+            var result = ledger.routeIncomeBatch(List.of(
+                    new IncomeRequest(id, TxChannel.SELL_CHEST, "test", coins, owner, owner, null, null, 50, mint, true, null),
+                    new IncomeRequest(id, TxChannel.SELL_CHEST, "test", dust, owner, owner, null, null, 10, mint, true, null)));
+            assertTrue(result.receipt().success());
+            assertEquals(2, callbacks.get());
+            assertEquals(5, result.payouts().get(coins).rentDeltaMinor());
+        }
+        try (var ledger = open(100)) {
+            assertEquals(15, ledger.balanceMinor(player, coins));
+            assertEquals(30, ledger.balanceMinor(island, coins));
+            assertEquals(5, ledger.balanceMinor(rent, coins));
+            assertEquals(10, ledger.balanceMinor(player, dust));
+        }
+    }
+
+    @Test
+    void vaultConcurrentSetUsesAbsoluteTarget() throws Exception {
+        try (var ledger = open(100_000); var workers = Executors.newFixedThreadPool(12)) {
+            var vault = new VaultServices(null, ledger);
+            var spec = ledger.currencies().require(coins);
+            UUID owner = UUID.fromString(player.ownerKey());
+            var jobs = new ArrayList<Future<?>>();
+            for (int i = 1; i <= 400; i++) {
+                int value = i;
+                jobs.add(workers.submit(() -> {
+                    var amount = java.math.BigDecimal.valueOf(value, 2);
+                    var result = value % 2 == 0
+                            ? vault.changeSync("test", owner, spec, amount, VaultServices.Change.SET)
+                            : vault.changeAsync("test", owner, spec, amount, VaultServices.Change.SET).join();
+                    assertEquals("SUCCESS", result.type());
+                    assertEquals(amount, result.balance());
+                }));
+            }
+            for (var job : jobs) job.get();
+        }
+    }
+
+    @Test
+    void failedWalBatchFailsDurableFutureAndRejectsFurtherWrites() throws Exception {
+        try (var ledger = open(100)) {
+            ledger.transact((db, tx) -> {
+                try (var sql = db.createStatement()) {
+                    sql.execute("CREATE TRIGGER reject_write BEFORE INSERT ON aethereco_accounts "
+                            + "BEGIN SELECT RAISE(ABORT, 'test write failure'); END");
+                }
+                return null;
+            }).toCompletableFuture().join();
+            var grant = transfer(leg(mint, -10), leg(player, 10));
+            var pending = ledger.submit(grant).toCompletableFuture();
+            assertThrows(CompletionException.class, pending::join);
+            assertFalse(ledger.isWriteAvailable());
+            assertThrows(CompletionException.class, () -> ledger.flush().join());
+            assertEquals(EconomyError.STORAGE_UNAVAILABLE, ledger.executeAtomic(grant).error());
+        }
+        try (var ledger = open(100)) {
+            assertEquals(0, ledger.balanceMinor(player, coins));
+        }
+    }
+
+    @Test
+    void idempotencyReadFailureCannotBecomeANewTransfer() throws Exception {
+        var grant = transfer(leg(mint, -10), leg(player, 10));
+        try (var ledger = open(100)) {
+            assertTrue(ledger.submit(grant).toCompletableFuture().join().success());
+        }
+        try (var ledger = open(100)) {
+            var field = SqliteLedger.class.getDeclaredField("psReadIdempotency");
+            field.setAccessible(true);
+            ((java.sql.PreparedStatement) field.get(ledger)).close();
+            assertThrows(IllegalStateException.class, () -> ledger.executeAtomic(grant));
+            assertEquals(10, ledger.balanceMinor(player, coins));
+        }
+    }
+
     private SqliteLedger open(long maxCap) throws Exception {
+        return open(maxCap, 131_072);
+    }
+
+    private SqliteLedger open(long maxCap, int capacity) throws Exception {
         return new SqliteLedger(directory.resolve("economy.db"), new CurrencyRegistry(List.of(
                 new CurrencySpec(coins, "Coins", "", 2, 0, maxCap, true, true, 0, true, null),
                 new CurrencySpec(dust, "Dust", "", 0, 0, Long.MAX_VALUE, false, false, 0, false, null)
-        )), Logger.getLogger("test"));
+        )), Logger.getLogger("test"), capacity);
     }
 
     private LedgerLeg leg(AccountId account, long delta) {

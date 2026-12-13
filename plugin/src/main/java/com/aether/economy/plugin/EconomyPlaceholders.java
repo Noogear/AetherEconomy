@@ -26,28 +26,28 @@ final class EconomyPlaceholders {
     static @Nullable AutoCloseable register(AetherEconomyPlugin plugin, SqliteLedger ledger, SqliteEconomyReports reports) {
         var expansion = AetherPlaceholders.register(plugin, "aethereco", true);
         expansion.module("", "AetherEconomy")
-                .pattern("balance_formatted_", CachePolicy.none(), (ctx, args) -> {
+                .pattern("balance_formatted_{currency}", CachePolicy.none(), (ctx, args) -> {
                     if (ctx.player() == null) return "0";
                     String suffix = args.stringAt(0);
                     return ledger.currencies().find(suffix)
                             .map(c -> c.symbol() + GROUPED.formatMinor(ledger.balanceMinor(AccountId.player(ctx.player().getUniqueId()), c.id()), c.scale()))
                             .orElse("0");
                 })
-                .pattern("balance_short_", CachePolicy.none(), (ctx, args) -> {
+                .pattern("balance_short_{currency}", CachePolicy.none(), (ctx, args) -> {
                     if (ctx.player() == null) return "0";
                     String suffix = args.stringAt(0);
                     return ledger.currencies().find(suffix)
                             .map(c -> c.symbol() + COMPACT.formatMinor(ledger.balanceMinor(AccountId.player(ctx.player().getUniqueId()), c.id()), c.scale()))
                             .orElse("0");
                 })
-                .pattern("balance_", CachePolicy.none(), (ctx, args) -> {
+                .pattern("balance_{currency}", CachePolicy.none(), (ctx, args) -> {
                     if (ctx.player() == null) return "0";
                     String suffix = args.stringAt(0);
                     return ledger.currencies().find(suffix)
                             .map(c -> MoneyMath128.formatMinor(ledger.balanceMinor(AccountId.player(ctx.player().getUniqueId()), c.id()), c.scale()))
                             .orElse("0");
                 })
-                .pattern("top_name_", CachePolicy.global(5_000L), (_, args) -> {
+                .pattern("top_name_{currency_rank}", CachePolicy.global(5_000L), (_, args) -> {
                     String suffix = args.stringAt(0);
                     int sep = suffix.lastIndexOf('_');
                     if (sep <= 0 || sep >= suffix.length() - 1) return "-";
@@ -59,7 +59,7 @@ final class EconomyPlaceholders {
                     EconomyReports.Balance top = reports.topCached(spec.id(), rank);
                     return top != null && top.playerName() != null ? top.playerName() : "-";
                 })
-                .pattern("top_value_", CachePolicy.global(5_000L), (_, args) -> {
+                .pattern("top_value_{currency_rank}", CachePolicy.global(5_000L), (_, args) -> {
                     String suffix = args.stringAt(0);
                     int sep = suffix.lastIndexOf('_');
                     if (sep <= 0 || sep >= suffix.length() - 1) return "0";
@@ -71,10 +71,10 @@ final class EconomyPlaceholders {
                     EconomyReports.Balance top = reports.topCached(spec.id(), rank);
                     return top != null ? spec.symbol() + GROUPED.formatMinor(top.minor(), spec.scale()) : "0";
                 })
-                .pattern("m2_", CachePolicy.global(5_000L), (_, args) -> ledger.currencies().find(args.stringAt(0))
+                .pattern("m2_{currency}", CachePolicy.global(5_000L), (_, args) -> ledger.currencies().find(args.stringAt(0))
                         .map(c -> c.symbol() + COMPACT.formatMinor(ledger.macroSnapshot(c.id()).circulatingSupplyMinor(), c.scale()))
                         .orElse("0"))
-                .pattern("inflation_24h_", CachePolicy.global(5_000L), (_, args) -> ledger.currencies().find(args.stringAt(0))
+                .pattern("inflation_24h_{currency}", CachePolicy.global(5_000L), (_, args) -> ledger.currencies().find(args.stringAt(0))
                         .map(c -> {
                             MacroSnapshot snap = ledger.macroSnapshot(c.id());
                             long supply = snap.circulatingSupplyMinor();

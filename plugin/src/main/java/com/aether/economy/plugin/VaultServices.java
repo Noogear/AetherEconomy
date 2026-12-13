@@ -254,7 +254,7 @@ final class VaultServices {
         }
     }
 
-    private Result changeSync(String pluginName, UUID owner, CurrencySpec spec, BigDecimal amount, Change change) {
+    Result changeSync(String pluginName, UUID owner, CurrencySpec spec, BigDecimal amount, Change change) {
         if (owner == null || spec == null || amount == null || amount.signum() < 0) {
             return Result.failure(balance(owner, spec), "Invalid account, currency or amount");
         }
@@ -265,25 +265,27 @@ final class VaultServices {
             return Result.failure(balance(owner, spec), "Invalid amount");
         }
         AccountId account = AccountId.player(owner);
-        long delta;
-        if (change == Change.SET) {
-            long before = ledger.balanceMinor(account, spec.id());
-            delta = units - before;
-        } else {
-            delta = change == Change.DEPOSIT ? units : -units;
-        }
-        if (delta == 0L) {
-            return Result.success(BigDecimal.ZERO, balance(owner, spec));
-        }
-        TransferReceipt receipt = ledger.executeAtomic(adjustment(pluginName, owner, spec, delta));
-        if (!receipt.success()) {
-            return Result.failure(balance(owner, spec), receipt.error() != null ? receipt.error().name() : "REJECTED");
-        }
-        return Result.success(BigDecimal.valueOf(Math.abs(delta), spec.scale()),
-                BigDecimal.valueOf(receipt.postBalancesMinor()[0], spec.scale()));
+        return ledger.withAccountLock(account, () -> {
+            long delta;
+            if (change == Change.SET) {
+                long before = ledger.balanceMinor(account, spec.id());
+                delta = units - before;
+            } else {
+                delta = change == Change.DEPOSIT ? units : -units;
+            }
+            if (delta == 0L) {
+                return Result.success(BigDecimal.ZERO, balance(owner, spec));
+            }
+            TransferReceipt receipt = ledger.executeAtomic(adjustment(pluginName, owner, spec, delta));
+            if (!receipt.success()) {
+                return Result.failure(balance(owner, spec), receipt.error() != null ? receipt.error().name() : "REJECTED");
+            }
+            return Result.success(BigDecimal.valueOf(Math.abs(delta), spec.scale()),
+                    BigDecimal.valueOf(receipt.postBalancesMinor()[0], spec.scale()));
+        });
     }
 
-    private CompletableFuture<Result> changeAsync(String pluginName, UUID owner, CurrencySpec spec, BigDecimal amount, Change change) {
+    CompletableFuture<Result> changeAsync(String pluginName, UUID owner, CurrencySpec spec, BigDecimal amount, Change change) {
         if (owner == null || spec == null || amount == null || amount.signum() < 0) {
             return CompletableFuture.completedFuture(Result.failure(balance(owner, spec), "Invalid account, currency or amount"));
         }
@@ -294,17 +296,19 @@ final class VaultServices {
             return CompletableFuture.completedFuture(Result.failure(balance(owner, spec), "Invalid amount"));
         }
         AccountId account = AccountId.player(owner);
-        long delta = change == Change.SET ? units - ledger.balanceMinor(account, spec.id())
-                : (change == Change.DEPOSIT ? units : -units);
-        if (delta == 0L) {
-            return CompletableFuture.completedFuture(Result.success(BigDecimal.ZERO, balance(owner, spec)));
-        }
-        return ledger.submit(adjustment(pluginName, owner, spec, delta))
-                .thenApply(receipt -> receipt.success()
-                        ? Result.success(BigDecimal.valueOf(Math.abs(delta), spec.scale()),
-                                BigDecimal.valueOf(receipt.postBalancesMinor()[0], spec.scale()))
-                        : Result.failure(balance(owner, spec), receipt.error() != null ? receipt.error().name() : "REJECTED"))
-                .toCompletableFuture();
+        return ledger.withAccountLock(account, () -> {
+            long delta = change == Change.SET ? units - ledger.balanceMinor(account, spec.id())
+                    : (change == Change.DEPOSIT ? units : -units);
+            if (delta == 0L) {
+                return CompletableFuture.completedFuture(Result.success(BigDecimal.ZERO, balance(owner, spec)));
+            }
+            return ledger.submit(adjustment(pluginName, owner, spec, delta))
+                    .thenApply(receipt -> receipt.success()
+                            ? Result.success(BigDecimal.valueOf(Math.abs(delta), spec.scale()),
+                                    BigDecimal.valueOf(receipt.postBalancesMinor()[0], spec.scale()))
+                            : Result.failure(balance(owner, spec), receipt.error() != null ? receipt.error().name() : "REJECTED"))
+                    .toCompletableFuture();
+        });
     }
 
     private Transfer transferSync(String pluginName, UUID from, UUID to, CurrencySpec currency, BigDecimal amount) {
@@ -395,9 +399,9 @@ final class VaultServices {
         return null;
     }
 
-    private enum Change { DEPOSIT, WITHDRAW, SET }
+    enum Change { DEPOSIT, WITHDRAW, SET }
 
-    private record Result(BigDecimal amount, BigDecimal balance, String type, String message) {
+    record Result(BigDecimal amount, BigDecimal balance, String type, String message) {
         static Result success(BigDecimal amount, BigDecimal balance) { return new Result(amount, balance, "SUCCESS", ""); }
         static Result failure(BigDecimal balance, String message) { return new Result(BigDecimal.ZERO, balance, "FAILURE", message); }
     }
