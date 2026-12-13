@@ -6,7 +6,7 @@ dependencies {
     compileOnly(libs.aether.kernel)
     testImplementation(libs.aether.kernel)
     for (module in listOf(libs.aether.database, libs.aether.economy, libs.aether.runtime, libs.aether.text,
-            libs.aether.hook, libs.aether.dialog, libs.caffeine, libs.paper.api)) {
+            libs.aether.hook, libs.aether.dialog, libs.aether.command, libs.aether.config, libs.caffeine, libs.paper.api)) {
         compileOnly(module)
         testImplementation(module)
     }

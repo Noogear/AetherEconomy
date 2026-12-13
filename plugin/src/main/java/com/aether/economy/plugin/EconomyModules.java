@@ -4,9 +4,11 @@ import com.aether.action.ActionResult;
 import com.aether.config.bind.SyncMode;
 import com.aether.config.bind.UnknownKeyPolicy;
 import com.aether.config.core.ConfigManager;
+import com.aether.config.diagnostic.ConfigDiagnostics;
 import com.aether.config.interpolate.InterpolationMode;
 import com.aether.config.paper.MessageBundle;
 import com.aether.config.paper.PaperDiagnostics;
+import com.aether.config.view.ConfigSection;
 import com.aether.config.yaml.YamlFormat;
 import com.aether.dialog.DeclarativeDialogHost;
 import com.aether.economy.ledger.CurrencyId;
@@ -18,8 +20,7 @@ import com.aether.economy.ledger.IslandRoutingPolicyProvider;
 import com.aether.kernel.ModuleContext;
 import com.aether.kernel.ReloadPrepared;
 import com.aether.kernel.Reloadable;
-import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.YamlConfiguration;
+import com.aether.runtime.hub.AetherServices;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -32,6 +33,8 @@ import org.bukkit.plugin.ServicePriority;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -46,6 +49,14 @@ import java.util.function.Supplier;
 import java.util.logging.Level;
 
 final class EconomyModules implements Listener {
+    private static final ConfigManager CONFIG_MANAGER = ConfigManager.builder()
+            .format(YamlFormat.create())
+            .syncMode(SyncMode.PATCH_MISSING)
+            .unknownKeys(UnknownKeyPolicy.IGNORE)
+            .strictMode(false)
+            .interpolation(InterpolationMode.ENV_AND_SYS)
+            .build();
+
     private final AetherEconomyPlugin plugin;
     private volatile CurrencyRegistry registry;
     private volatile long payConfirmThresholdMinor = 1_000_000L;
@@ -60,18 +71,16 @@ final class EconomyModules implements Listener {
 
     void configure(ModuleContext ctx) {
         var scope = ctx.scope();
-        plugin.saveDefaultConfig();
-        var configManager = ConfigManager.builder()
-                .format(YamlFormat.create())
-                .syncMode(SyncMode.PATCH_MISSING)
-                .unknownKeys(UnknownKeyPolicy.IGNORE)
-                .strictMode(false)
-                .interpolation(InterpolationMode.ENV_AND_SYS)
-                .build();
+        Path dataDir = plugin.getDataFolder().toPath();
+        Path configPath = dataDir.resolve("config.yml");
+        if (!Files.exists(configPath)) {
+            plugin.saveDefaultConfig();
+        }
+        ConfigSection root = parseConfigFile(configPath);
         messages = MessageBundle.loadDefault(
-                configManager, plugin.getDataFolder().toPath(), PaperDiagnostics.resourceProvider(plugin),
-                plugin.getConfig().getString("locale", "zh_CN"), "lang/zh_CN.yml", "lang/en_US.yml");
-        var dialogRoot = plugin.getDataFolder().toPath().resolve("dialogs");
+                CONFIG_MANAGER, dataDir, PaperDiagnostics.resourceProvider(plugin),
+                root.getString("locale", "zh_CN"), "lang/zh_CN.yml", "lang/en_US.yml");
+        var dialogRoot = dataDir.resolve("dialogs");
         if (!Files.exists(dialogRoot.resolve("transfer_confirm.yml"))) {
             plugin.saveResource("dialogs/transfer_confirm.yml", false);
         }
@@ -89,12 +98,11 @@ final class EconomyModules implements Listener {
             throw new IllegalStateException("Failed to load transfer_confirm dialog\n" + dialogDiagnostics.formatAll());
         }
 
-        ConfigurationSection definitions = Objects.requireNonNull(
-                plugin.getConfig().getConfigurationSection("currencies"), "Missing currencies");
+        ConfigSection definitions = root.optionalSection("currencies")
+                .orElseThrow(() -> new IllegalStateException("Missing currencies section in config.yml"));
         registry = parseCurrencies(definitions, null);
-        payConfirmThresholdMinor = Math.max(0L, plugin.getConfig().getLong("pay-confirm-threshold-minor", 1_000_000L));
+        payConfirmThresholdMinor = Math.max(0L, root.getLong("pay-confirm-threshold-minor", 1_000_000L));
 
-        Path configPath = plugin.getDataFolder().toPath().resolve("config.yml");
         ctx.onReload(createConfigReloadable(
                 configPath,
                 () -> this.registry,
@@ -109,7 +117,6 @@ final class EconomyModules implements Listener {
                 },
                 threshold -> this.payConfirmThresholdMinor = threshold,
                 () -> {
-                    plugin.reloadConfig();
                     var msgReload = messages.reload();
                     if (!msgReload.success()) {
                         plugin.getLogger().log(Level.WARNING, "MessageBundle reload reported diagnostics");
@@ -120,6 +127,23 @@ final class EconomyModules implements Listener {
                     }
                 }
         ));
+    }
+
+    private static ConfigSection parseConfigFile(Path configPath) {
+        if (!Files.isRegularFile(configPath)) {
+            throw new IllegalStateException("Missing economy config file: " + configPath);
+        }
+        try {
+            String raw = Files.readString(configPath, StandardCharsets.UTF_8);
+            ConfigDiagnostics diag = new ConfigDiagnostics();
+            ConfigSection section = CONFIG_MANAGER.parseSection(configPath.getFileName().toString(), new StringReader(raw), diag);
+            if (diag.hasErrors()) {
+                throw new IllegalArgumentException("Invalid economy config:\n" + diag.formatAll());
+            }
+            return section;
+        } catch (IOException ex) {
+            throw new IllegalStateException("Failed to read economy config: " + configPath, ex);
+        }
     }
 
     /**
@@ -134,15 +158,10 @@ final class EconomyModules implements Listener {
             @Nullable Runnable afterCommit
     ) {
         return () -> {
-            if (!Files.isRegularFile(configPath)) {
-                throw new IllegalStateException("Missing economy config file: " + configPath);
-            }
-            YamlConfiguration yaml = YamlConfiguration.loadConfiguration(configPath.toFile());
-            ConfigurationSection definitions = yaml.getConfigurationSection("currencies");
-            if (definitions == null) {
-                throw new IllegalArgumentException("Missing currencies section in " + configPath.getFileName());
-            }
-            long threshold = yaml.getLong("pay-confirm-threshold-minor", 1_000_000L);
+            ConfigSection root = parseConfigFile(configPath);
+            ConfigSection definitions = root.optionalSection("currencies").orElseThrow(() ->
+                    new IllegalArgumentException("Missing currencies section in " + configPath.getFileName()));
+            long threshold = root.getLong("pay-confirm-threshold-minor", 1_000_000L);
             if (threshold < 0L) {
                 throw new IllegalArgumentException("pay-confirm-threshold-minor must be >= 0");
             }
@@ -159,16 +178,16 @@ final class EconomyModules implements Listener {
         };
     }
 
-    static CurrencyRegistry parseCurrencies(ConfigurationSection definitions, @Nullable CurrencyRegistry existing) {
+    static CurrencyRegistry parseCurrencies(ConfigSection definitions, @Nullable CurrencyRegistry existing) {
         Objects.requireNonNull(definitions, "definitions");
-        Set<String> keys = definitions.getKeys(false);
+        Set<String> keys = definitions.keys();
         if (keys.isEmpty()) {
             throw new IllegalArgumentException("Currency definitions must not be empty");
         }
         if (existing == null) {
             var currencies = new ArrayList<CurrencySpec>(keys.size());
             for (String key : keys) {
-                ConfigurationSection currency = Objects.requireNonNull(definitions.getConfigurationSection(key), key);
+                ConfigSection currency = definitions.exactSection(key);
                 currencies.add(readCurrencySpec(new CurrencyId(currencies.size(), key), currency));
             }
             return new CurrencyRegistry(currencies);
@@ -182,7 +201,7 @@ final class EconomyModules implements Listener {
         for (String key : keys) {
             CurrencySpec previous = existing.find(key).orElseThrow(() ->
                     new IllegalArgumentException("Hot reload cannot add new currency: " + key));
-            ConfigurationSection currency = Objects.requireNonNull(definitions.getConfigurationSection(key), key);
+            ConfigSection currency = definitions.exactSection(key);
             CurrencySpec updated = readCurrencySpec(previous.id(), currency);
             if (updated.scale() != previous.scale()) {
                 throw new IllegalArgumentException(
@@ -198,18 +217,18 @@ final class EconomyModules implements Listener {
         return new CurrencyRegistry(Arrays.asList(ordered));
     }
 
-    private static CurrencySpec readCurrencySpec(CurrencyId id, ConfigurationSection currency) {
+    private static CurrencySpec readCurrencySpec(CurrencyId id, ConfigSection currency) {
         return new CurrencySpec(
                 id,
                 currency.getString("display-name", id.key()),
                 currency.getString("symbol", ""),
-                currency.getInt("scale"),
+                currency.getInt("scale", 0),
                 currency.getLong("default-balance-minor", 0L),
                 currency.getLong("max-balance-minor", Long.MAX_VALUE),
-                currency.getBoolean("vault-primary"),
-                currency.getBoolean("payable"),
-                currency.getInt("pay-tax-ppm"),
-                currency.getBoolean("island-bank-allowed"),
+                currency.getBoolean("vault-primary", false),
+                currency.getBoolean("payable", false),
+                currency.getInt("pay-tax-ppm", 0),
+                currency.getBoolean("island-bank-allowed", false),
                 currency.getString("expire-cron", null)
         );
     }
@@ -217,10 +236,8 @@ final class EconomyModules implements Listener {
     void startLedger(ModuleContext ctx) throws IOException, SQLException {
         var scope = ctx.scope();
         ledger = scope.track(new SqliteLedger(plugin.getDataPath().resolve("data/economy.db"), registry, plugin.getLogger()));
-        var services = plugin.getServer().getServicesManager();
-        ledger.registerRoutingPolicy(services.load(IslandRoutingPolicyProvider.class));
-        scope.onClose(() -> services.unregisterAll(plugin));
-        services.register(EconomyLedgerService.class, ledger, plugin, ServicePriority.High);
+        ledger.registerRoutingPolicy(AetherServices.find(plugin, IslandRoutingPolicyProvider.class));
+        scope.track(AetherServices.register(plugin, EconomyLedgerService.class, ledger, ServicePriority.High));
         scope.registerListener(plugin, this);
         for (var online : plugin.getServer().getOnlinePlayers()) {
             ledger.onPlayerJoin(online.getUniqueId(), online.getName());
@@ -235,9 +252,7 @@ final class EconomyModules implements Listener {
     void startReports(ModuleContext ctx) {
         var scope = ctx.scope();
         reports = scope.track(new SqliteEconomyReports(ledger.databasePath(), registry, ledger));
-        var services = plugin.getServer().getServicesManager();
-        services.register(EconomyReports.class, reports, plugin, ServicePriority.High);
-        scope.onClose(() -> services.unregister(EconomyReports.class, reports));
+        scope.track(AetherServices.register(plugin, EconomyReports.class, reports, ServicePriority.High));
     }
 
     void registerVault(ModuleContext ctx) {
@@ -245,7 +260,8 @@ final class EconomyModules implements Listener {
     }
 
     void registerCommands(ModuleContext ctx) {
-        new EconomyCommands(plugin, ledger, reports, () -> payConfirmThresholdMinor, dialogs, messages).register();
+        var commands = new EconomyCommands(plugin, ledger, reports, () -> payConfirmThresholdMinor, dialogs, messages).register();
+        ctx.scope().onClose(() -> commands.unregisterOwner("aethereconomy"));
     }
 
     void registerPlaceholders(ModuleContext ctx) {
@@ -284,7 +300,7 @@ final class EconomyModules implements Listener {
     @EventHandler
     public void onServiceUnregister(ServiceUnregisterEvent event) {
         if (ledger != null && event.getProvider().getService() == IslandRoutingPolicyProvider.class) {
-            ledger.registerRoutingPolicy(plugin.getServer().getServicesManager().load(IslandRoutingPolicyProvider.class));
+            ledger.registerRoutingPolicy(AetherServices.find(plugin, IslandRoutingPolicyProvider.class));
         }
     }
 }
