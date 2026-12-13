@@ -27,21 +27,22 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 
 final class EconomyCommands {
     private final AetherEconomyPlugin plugin;
     private final SqliteLedger ledger;
     private final EconomyReports reports;
-    private final long payConfirmThresholdMinor;
+    private final LongSupplier payConfirmThresholdMinor;
     private final DeclarativeDialogHost dialogs;
     private final MessageBundle messages;
 
-    EconomyCommands(AetherEconomyPlugin plugin, SqliteLedger ledger, EconomyReports reports, long payConfirmThresholdMinor,
+    EconomyCommands(AetherEconomyPlugin plugin, SqliteLedger ledger, EconomyReports reports, LongSupplier payConfirmThresholdMinor,
                     DeclarativeDialogHost dialogs, MessageBundle messages) {
         this.plugin = plugin;
         this.ledger = ledger;
         this.reports = reports;
-        this.payConfirmThresholdMinor = Math.max(0L, payConfirmThresholdMinor);
+        this.payConfirmThresholdMinor = payConfirmThresholdMinor;
         this.dialogs = dialogs;
         this.messages = messages;
     }
@@ -234,7 +235,8 @@ final class EconomyCommands {
             }
         };
 
-        if (payConfirmThresholdMinor > 0L && amount >= payConfirmThresholdMinor) {
+        long threshold = Math.max(0L, payConfirmThresholdMinor.getAsLong());
+        if (threshold > 0L && amount >= threshold) {
             if (!dialogs.open(sender, "transfer_confirm", Map.of(
                     "recipient", recipientName,
                     "amount", display(currency, amount), "net", netDisplay,

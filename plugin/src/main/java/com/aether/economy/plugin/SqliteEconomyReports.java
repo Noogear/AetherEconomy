@@ -41,7 +41,7 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
     private static final int BALTOP_MAX_ENTRIES = 1_000;
 
     private final Path databasePath;
-    private final CurrencyRegistry currencies;
+    private volatile CurrencyRegistry currencies;
     private final @Nullable SqliteLedger ledger;
     private final ExecutorService reader;
     private final Connection readConnection;
@@ -128,6 +128,14 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
         return conn;
     }
 
+    void updateCurrencies(CurrencyRegistry updated) {
+        this.currencies = Objects.requireNonNull(updated, "updated");
+    }
+
+    private CurrencyRegistry activeCurrencies() {
+        return ledger != null ? ledger.currencies() : currencies;
+    }
+
     public @Nullable Balance topCached(CurrencyId currency, int rankOneBased) {
         if (rankOneBased < 1) return null;
         CachedLeaderboard cached = leaderboardCache.get(currency.ordinal());
@@ -141,14 +149,14 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
 
     @Override
     public CompletionStage<Snapshot> snapshot(CurrencyId currency, Instant since) {
-        CurrencySpec spec = currencies.require(currency);
+        CurrencySpec spec = activeCurrencies().require(currency);
         long minHour = Math.max(0L, since.toEpochMilli() / 3_600_000L);
         return CompletableFuture.supplyAsync(() -> querySnapshot(spec, minHour), reader);
     }
 
     @Override
     public CompletionStage<List<Balance>> leaderboard(CurrencyId currency, int page) {
-        CurrencySpec spec = currencies.require(currency);
+        CurrencySpec spec = activeCurrencies().require(currency);
         int safePage = Math.max(1, page);
         CachedLeaderboard cached = leaderboardCache.get(spec.id().ordinal());
         long now = System.currentTimeMillis();
@@ -260,7 +268,7 @@ public final class SqliteEconomyReports implements EconomyReports, AutoCloseable
                     int chOrd = rs.getInt(4);
                     int typeOrd = rs.getInt(5);
                     if (chOrd < 0 || chOrd >= channels.length || typeOrd < 0 || typeOrd >= types.length) continue;
-                    var specOpt = currencies.find(rs.getString(7));
+                    var specOpt = activeCurrencies().find(rs.getString(7));
                     if (specOpt.isEmpty()) continue;
                     UUID txId = SqliteKeyCodec.readUuid(rs, 2);
                     if (txId == null) continue;

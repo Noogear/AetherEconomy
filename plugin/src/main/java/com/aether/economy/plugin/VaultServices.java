@@ -33,18 +33,26 @@ import java.util.logging.Level;
 final class VaultServices {
     private final AetherEconomyPlugin plugin;
     private final SqliteLedger ledger;
-    private final CurrencySpec primary;
-    private final List<String> currencyKeys;
 
     VaultServices(AetherEconomyPlugin plugin, SqliteLedger ledger) {
         this.plugin = plugin;
         this.ledger = ledger;
-        this.primary = ledger.currencies().all().stream().filter(CurrencySpec::vaultPrimary).findFirst().orElse(null);
-        this.currencyKeys = ledger.currencies().all().stream().map(spec -> spec.id().key()).toList();
+    }
+
+    private CurrencySpec primary() {
+        return ledger.currencies().primary();
+    }
+
+    private List<String> currencyKeys() {
+        return ledger.currencies().all().stream().map(spec -> spec.id().key()).toList();
     }
 
     void register() {
-        if (primary == null) {
+        CurrencySpec configuredPrimary = ledger.currencies().all().stream()
+                .filter(CurrencySpec::vaultPrimary)
+                .findFirst()
+                .orElse(null);
+        if (configuredPrimary == null) {
             plugin.getLogger().info("No vault-primary currency configured; skipping Vault/VaultUnlocked registration.");
             return;
         }
@@ -63,7 +71,7 @@ final class VaultServices {
                 return unlocked ? unlocked(proxy, method, input, api, async, false) : legacy(proxy, method, input, api);
             });
             registerProvider(type, provider);
-            plugin.getLogger().info("Registered " + namespace + ".Economy provider (primary=" + primary.id().key() + ").");
+            plugin.getLogger().info("Registered " + namespace + ".Economy provider (primary=" + primary().id().key() + ").");
         } catch (ClassNotFoundException ignored) {
             // Optional plugin not installed.
         } catch (ReflectiveOperationException | LinkageError e) {
@@ -99,20 +107,21 @@ final class VaultServices {
     }
 
     private Object legacy(Object proxy, Method method, Object[] args, Responses api) throws Throwable {
+        CurrencySpec primarySpec = primary();
         return switch (method.getName()) {
             case "isEnabled" -> plugin.isEnabled();
             case "getName" -> plugin.getName();
             case "hasBankSupport" -> false;
-            case "fractionalDigits" -> primary.scale();
-            case "format" -> formatDouble((double) args[0], primary);
-            case "currencyNamePlural", "currencyNameSingular" -> primary.displayName();
+            case "fractionalDigits" -> primarySpec.scale();
+            case "format" -> formatDouble((double) args[0], primarySpec);
+            case "currencyNamePlural", "currencyNameSingular" -> primarySpec.displayName();
             case "hasAccount", "createPlayerAccount" -> playerId(args[0]) != null;
-            case "getBalance" -> balance(playerId(args[0]), primary).doubleValue();
-            case "has" -> affordable(playerId(args[0]), primary, decimal(args[args.length - 1]));
+            case "getBalance" -> balance(playerId(args[0]), primarySpec).doubleValue();
+            case "has" -> affordable(playerId(args[0]), primarySpec, decimal(args[args.length - 1]));
             case "depositPlayer", "withdrawPlayer" -> {
                 BigDecimal amount = decimal(args[args.length - 1]);
                 var type = method.getName().equals("depositPlayer") ? Change.DEPOSIT : Change.WITHDRAW;
-                yield api.response(changeSync("Vault", playerId(args[0]), primary, amount, type));
+                yield api.response(changeSync("Vault", playerId(args[0]), primarySpec, amount, type));
             }
             case "getBanks" -> List.of();
             default -> method.isDefault()
@@ -128,26 +137,26 @@ final class VaultServices {
             case "isEnabled" -> plugin.isEnabled();
             case "getName" -> plugin.getName();
             case "hasSharedAccountSupport" -> false;
-            case "hasMultiCurrencySupport" -> currencyKeys.size() > 1;
+            case "hasMultiCurrencySupport" -> currencyKeys().size() > 1;
             case "supportsAsync" -> async != null;
             case "async" -> Optional.ofNullable(async);
-            case "fractionalDigits" -> currencyOptional(args, 1).map(CurrencySpec::scale).orElse(primary.scale());
+            case "fractionalDigits" -> currencyOptional(args, 1).map(CurrencySpec::scale).orElse(primary().scale());
             case "format" -> {
                 BigDecimal value = BigDecimal.ZERO;
-                CurrencySpec display = primary;
+                CurrencySpec display = primary();
                 for (int i = 0; i < args.length; i++) {
                     if (args[i] instanceof BigDecimal amount) {
                         value = amount;
-                        display = currencyOptional(args, i + 1).orElse(primary);
+                        display = currencyOptional(args, i + 1).orElse(primary());
                         break;
                     }
                 }
                 yield display.symbol() + value.setScale(display.scale(), RoundingMode.HALF_UP).toPlainString();
             }
             case "hasCurrency" -> args.length > 0 && args[0] instanceof String s && ledger.currencies().find(s).isPresent();
-            case "getDefaultCurrency" -> primary.id().key();
-            case "defaultCurrencyNamePlural", "defaultCurrencyNameSingular" -> primary.displayName();
-            case "currencies" -> currencyKeys;
+            case "getDefaultCurrency" -> primary().id().key();
+            case "defaultCurrencyNamePlural", "defaultCurrencyNameSingular" -> primary().displayName();
+            case "currencies" -> currencyKeys();
             case "createAccount" -> {
                 boolean isPlayer = !(args[args.length - 1] instanceof Boolean flag) || flag;
                 if (isPlayer && args[0] instanceof UUID id && args[1] instanceof String accountName) {
@@ -214,7 +223,7 @@ final class VaultServices {
     }
 
     private Optional<CurrencySpec> currencyOptional(Object[] args, int slot) {
-        if (slot >= args.length || args[slot] == null || "".equals(args[slot])) return Optional.of(primary);
+        if (slot >= args.length || args[slot] == null || "".equals(args[slot])) return Optional.of(primary());
         if (!(args[slot] instanceof String key)) return Optional.empty();
         return ledger.currencies().find(key);
     }
