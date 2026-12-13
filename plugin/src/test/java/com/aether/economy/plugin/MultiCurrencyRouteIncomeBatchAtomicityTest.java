@@ -9,7 +9,7 @@ import com.aether.economy.ledger.EconomyLedgerService;
 import com.aether.economy.ledger.ExpenseRequest;
 import com.aether.economy.ledger.IncomeBatchReceipt;
 import com.aether.economy.ledger.IncomeRequest;
-import com.aether.economy.ledger.IslandRoutingPolicyProvider;
+import com.aether.economy.ledger.IncomeRoutingPolicyProvider;
 import com.aether.economy.ledger.LedgerLeg;
 import com.aether.economy.ledger.RoutingPlan;
 import com.aether.economy.ledger.TxChannel;
@@ -54,7 +54,7 @@ class MultiCurrencyRouteIncomeBatchAtomicityTest {
         AtomicBoolean routeDustToDisabledIsland = new AtomicBoolean(false);
 
         try (var ledger = open()) {
-            ledger.registerRoutingPolicy(new IslandRoutingPolicyProvider() {
+            ledger.registerRoutingPolicy(new IncomeRoutingPolicyProvider() {
                 @Override
                 public RoutingPlan planIncome(IncomeRequest req, EconomyLedgerService service) {
                     if (req.currency().equals(coins)) {

@@ -9,7 +9,7 @@ import com.aether.economy.ledger.LedgerLeg;
 import com.aether.economy.ledger.IncomeRequest;
 import com.aether.economy.ledger.EconomyLedgerService;
 import com.aether.economy.ledger.ExpenseRequest;
-import com.aether.economy.ledger.IslandRoutingPolicyProvider;
+import com.aether.economy.ledger.IncomeRoutingPolicyProvider;
 import com.aether.economy.ledger.RoutingPlan;
 import com.aether.economy.ledger.MultiLegTransfer;
 import com.aether.economy.ledger.TxChannel;
@@ -388,7 +388,7 @@ class SqliteLedgerTest {
         var rent = AccountId.island(host);
         var callbacks = new java.util.concurrent.atomic.AtomicInteger();
         try (var ledger = open(100)) {
-            ledger.registerRoutingPolicy(new IslandRoutingPolicyProvider() {
+            ledger.registerRoutingPolicy(new IncomeRoutingPolicyProvider() {
                 @Override public RoutingPlan planIncome(IncomeRequest req, EconomyLedgerService service) {
                     if (req.currency().equals(coins)) {
                         return RoutingPlan.allow(UUID.fromString(island.ownerKey()), 30, 15, 5, host,

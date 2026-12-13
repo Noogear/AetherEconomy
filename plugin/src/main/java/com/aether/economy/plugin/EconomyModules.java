@@ -16,7 +16,7 @@ import com.aether.economy.ledger.CurrencyRegistry;
 import com.aether.economy.ledger.CurrencySpec;
 import com.aether.economy.ledger.EconomyLedgerService;
 import com.aether.economy.ledger.EconomyReports;
-import com.aether.economy.ledger.IslandRoutingPolicyProvider;
+import com.aether.economy.ledger.IncomeRoutingPolicyProvider;
 import com.aether.kernel.ModuleContext;
 import com.aether.kernel.ReloadPrepared;
 import com.aether.kernel.Reloadable;
@@ -236,7 +236,7 @@ final class EconomyModules implements Listener {
     void startLedger(ModuleContext ctx) throws IOException, SQLException {
         var scope = ctx.scope();
         ledger = scope.track(new SqliteLedger(plugin.getDataPath().resolve("data/economy.db"), registry, plugin.getLogger()));
-        ledger.registerRoutingPolicy(AetherServices.find(plugin, IslandRoutingPolicyProvider.class));
+        ledger.registerRoutingPolicy(AetherServices.find(plugin, IncomeRoutingPolicyProvider.class));
         scope.track(AetherServices.register(plugin, EconomyLedgerService.class, ledger, ServicePriority.High));
         scope.registerListener(plugin, this);
         for (var online : plugin.getServer().getOnlinePlayers()) {
@@ -292,15 +292,15 @@ final class EconomyModules implements Listener {
 
     @EventHandler
     public void onServiceRegister(ServiceRegisterEvent event) {
-        if (ledger != null && event.getProvider().getService() == IslandRoutingPolicyProvider.class) {
-            ledger.registerRoutingPolicy((IslandRoutingPolicyProvider) event.getProvider().getProvider());
+        if (ledger != null && event.getProvider().getService() == IncomeRoutingPolicyProvider.class) {
+            ledger.registerRoutingPolicy((IncomeRoutingPolicyProvider) event.getProvider().getProvider());
         }
     }
 
     @EventHandler
     public void onServiceUnregister(ServiceUnregisterEvent event) {
-        if (ledger != null && event.getProvider().getService() == IslandRoutingPolicyProvider.class) {
-            ledger.registerRoutingPolicy(AetherServices.find(plugin, IslandRoutingPolicyProvider.class));
+        if (ledger != null && event.getProvider().getService() == IncomeRoutingPolicyProvider.class) {
+            ledger.registerRoutingPolicy(AetherServices.find(plugin, IncomeRoutingPolicyProvider.class));
         }
     }
 }

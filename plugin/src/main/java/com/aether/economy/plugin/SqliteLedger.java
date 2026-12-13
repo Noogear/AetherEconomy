@@ -7,7 +7,7 @@ import com.aether.economy.ledger.CurrencyRegistry;
 import com.aether.economy.ledger.CurrencySpec;
 import com.aether.economy.ledger.EconomyError;
 import com.aether.economy.ledger.EconomyLedgerService;
-import com.aether.economy.ledger.IslandRoutingPolicyProvider;
+import com.aether.economy.ledger.IncomeRoutingPolicyProvider;
 import com.aether.economy.ledger.LedgerRejected;
 import com.aether.economy.ledger.LedgerWork;
 import com.aether.economy.ledger.MacroSnapshot;
@@ -95,7 +95,7 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
     private final PreparedStatement psReadIdempotency;
     private final SqliteWalWriter walWriter;
 
-    private volatile @Nullable IslandRoutingPolicyProvider routingPolicy;
+    private volatile @Nullable IncomeRoutingPolicyProvider routingPolicy;
 
     public SqliteLedger(Path databasePath, CurrencyRegistry registry, Logger logger) throws IOException, SQLException {
         this(databasePath, registry, logger, 131_072);
@@ -255,12 +255,12 @@ public final class SqliteLedger implements EconomyLedgerService, AutoCloseable {
     }
 
     @Override
-    public void registerRoutingPolicy(@Nullable IslandRoutingPolicyProvider provider) {
+    public void registerRoutingPolicy(@Nullable IncomeRoutingPolicyProvider provider) {
         this.routingPolicy = provider;
     }
 
     @Override
-    public @Nullable IslandRoutingPolicyProvider routingPolicy() {
+    public @Nullable IncomeRoutingPolicyProvider routingPolicy() {
         return routingPolicy;
     }
 
