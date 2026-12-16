@@ -11,6 +11,7 @@ import com.aether.config.paper.PaperDiagnostics;
 import com.aether.config.view.ConfigSection;
 import com.aether.config.yaml.YamlFormat;
 import com.aether.dialog.DeclarativeDialogHost;
+import com.aether.dialog.DialogModule;
 import com.aether.economy.ledger.CurrencyId;
 import com.aether.economy.ledger.CurrencyRegistry;
 import com.aether.economy.ledger.CurrencySpec;
@@ -84,7 +85,7 @@ final class EconomyModules implements Listener {
         if (!Files.exists(dialogRoot.resolve("transfer_confirm.yml"))) {
             plugin.saveResource("dialogs/transfer_confirm.yml", false);
         }
-        dialogs = scope.track(new DeclarativeDialogHost(plugin, dialogRoot, messages));
+        dialogs = scope.track(DialogModule.host(plugin, dialogRoot, messages));
         dialogs.registry().requireDialog("transfer_confirm");
         dialogs.registry().registerActionHandle("economy:confirm-transfer", context -> {
             if (!(context.value("confirm") instanceof Runnable confirm)) {
